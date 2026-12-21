@@ -140,9 +140,13 @@ jobs:
       - name: Configure, build & test (MSVC)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DLIBGEO_BUILD_SHARED=ON -DLIBGEO_BUILD_STATIC=ON -DLIBGEO_BUILD_TESTS=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   macos-swift:
     runs-on: macos-15

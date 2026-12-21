@@ -46,6 +46,10 @@ if(WIN32)
             set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
         endif()
     endif()
+    if(MSVC)
+        # ioke_sha256.c uses C11 <stdatomic.h>, which MSVC gates behind this flag.
+        add_compile_options($<$<COMPILE_LANGUAGE:C>:/experimental:c11atomics>)
+    endif()
 endif()
 
 if(LIBGEO_HARDEN_BUILD)
