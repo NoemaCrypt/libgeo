@@ -138,10 +138,9 @@ jobs:
         run: vcpkg install openssl:x64-windows
 
       - name: Configure, build & test (MSVC)
+        shell: pwsh
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
-            -DLIBGEO_BUILD_SHARED=ON -DLIBGEO_BUILD_STATIC=ON -DLIBGEO_BUILD_TESTS=ON
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DLIBGEO_BUILD_SHARED=ON -DLIBGEO_BUILD_STATIC=ON -DLIBGEO_BUILD_TESTS=ON
           cmake --build build --config Release --parallel
           ctest --test-dir build -C Release --output-on-failure
 
