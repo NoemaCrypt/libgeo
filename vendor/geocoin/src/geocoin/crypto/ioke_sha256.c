@@ -2,8 +2,26 @@
 
 #include <limits.h>
 #include <stdint.h>
-#include <stdatomic.h>
 #include <string.h>
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <windows.h>
+typedef volatile LONG ioke_atomic_int;
+#define ioke_atomic_load_relaxed(p)      ((int)InterlockedCompareExchange((p), 0, 0))
+#define ioke_atomic_load_acquire(p)      ((int)InterlockedCompareExchange((p), 0, 0))
+#define ioke_atomic_store_relaxed(p, v)  ((void)InterlockedExchange((p), (LONG)(v)))
+#define ioke_atomic_cas_init(p, exp, v)  ((void)InterlockedCompareExchange((p), (LONG)(v), (LONG)(exp)))
+#else
+#include <stdatomic.h>
+typedef atomic_int ioke_atomic_int;
+#define ioke_atomic_load_relaxed(p)      atomic_load_explicit((p), memory_order_relaxed)
+#define ioke_atomic_load_acquire(p)      atomic_load_explicit((p), memory_order_acquire)
+#define ioke_atomic_store_relaxed(p, v)  atomic_store_explicit((p), (v), memory_order_relaxed)
+#define ioke_atomic_cas_init(p, exp, v)  do { \
+    int _e = (exp); \
+    atomic_compare_exchange_strong_explicit((p), &_e, (v), memory_order_release, memory_order_acquire); \
+} while (0)
+#endif
 
 #if defined(_MSC_VER) && \
     (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
@@ -36,8 +54,8 @@ static const uint32_t SHA256_IV[8] = {
     0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U
 };
 
-static atomic_int ioke_sha256_backend_override = IOKE_SHA256_BACKEND_AUTO;
-static atomic_int ioke_sha256_native_available_cached = -1;
+static ioke_atomic_int ioke_sha256_backend_override = IOKE_SHA256_BACKEND_AUTO;
+static ioke_atomic_int ioke_sha256_native_available_cached = -1;
 
 /* =============================================================================
  * Architecture availability
@@ -100,8 +118,8 @@ static int ioke_sha256_can_use_x86_sha_ni(void) {
 
 /* Cache the Apple SHA2 capability for both native and automatic dispatch. */
 static int ioke_sha256_can_use_arm64_sha2(void) {
-    static atomic_int available_cached = -1;
-    const int cached = atomic_load_explicit(&available_cached, memory_order_relaxed);
+    static ioke_atomic_int available_cached = -1;
+    const int cached = ioke_atomic_load_relaxed(&available_cached);
     if (cached >= 0) {
         return cached;
     }
@@ -109,13 +127,13 @@ static int ioke_sha256_can_use_arm64_sha2(void) {
     size_t len = sizeof(available);
     const int supported = sysctlbyname("hw.optional.arm.FEAT_SHA256", &available, &len, NULL, 0) == 0 &&
                           len == sizeof(available) && available != 0;
-    atomic_store_explicit(&available_cached, supported, memory_order_relaxed);
+    ioke_atomic_store_relaxed(&available_cached, supported);
     return supported;
 }
 #endif
 
 static int ioke_sha256_can_use_native(void) {
-    const int cached = atomic_load_explicit(&ioke_sha256_native_available_cached, memory_order_relaxed);
+    const int cached = ioke_atomic_load_relaxed(&ioke_sha256_native_available_cached);
     if (cached >= 0) {
         return cached;
     }
@@ -132,7 +150,7 @@ static int ioke_sha256_can_use_native(void) {
 #if defined(GEOCOIN_MACOS_ARM64)
     available = ioke_sha256_can_use_arm64_sha2();
 #endif
-    atomic_store_explicit(&ioke_sha256_native_available_cached, available, memory_order_relaxed);
+    ioke_atomic_store_relaxed(&ioke_sha256_native_available_cached, available);
     return available;
 }
 
@@ -386,7 +404,7 @@ static void ioke_sha256_compress_blocks(uint32_t state[8], const uint8_t* data, 
 #elif defined(IOKE_SHA256_FORCE_LEGACY_IMPL)
     ioke_sha256_compress_legacy(state, data, blocks);
 #else
-    const int requested = atomic_load_explicit(&ioke_sha256_backend_override, memory_order_relaxed);
+    const int requested = ioke_atomic_load_relaxed(&ioke_sha256_backend_override);
     if (requested == IOKE_SHA256_BACKEND_LEGACY) {
         ioke_sha256_compress_legacy(state, data, blocks);
         return;
@@ -411,8 +429,8 @@ static void ioke_sha256_compress_blocks(uint32_t state[8], const uint8_t* data, 
         return;
     }
 
-    static atomic_int impl_selected = -1;
-    int selected = atomic_load_explicit(&impl_selected, memory_order_acquire);
+    static ioke_atomic_int impl_selected = -1;
+    int selected = ioke_atomic_load_acquire(&impl_selected);
     if (selected < 0) {
         int choice = 0;
 #if defined(IOKE_SHA256_HAVE_X86_SHA_NI)
@@ -429,15 +447,8 @@ static void ioke_sha256_compress_blocks(uint32_t state[8], const uint8_t* data, 
             choice = 2;
         }
 #endif
-        int expected = -1;
-        atomic_compare_exchange_strong_explicit(
-            &impl_selected,
-            &expected,
-            choice,
-            memory_order_release,
-            memory_order_acquire
-        );
-        selected = atomic_load_explicit(&impl_selected, memory_order_acquire);
+        ioke_atomic_cas_init(&impl_selected, -1, choice);
+        selected = ioke_atomic_load_acquire(&impl_selected);
     }
 
     if (selected == 1) {
@@ -464,9 +475,9 @@ void ioke_sha256_set_backend(int backend) {
     if (backend == IOKE_SHA256_BACKEND_LEGACY ||
         backend == IOKE_SHA256_BACKEND_NATIVE ||
         backend == IOKE_SHA256_BACKEND_AUTO) {
-        atomic_store_explicit(&ioke_sha256_backend_override, backend, memory_order_relaxed);
+        ioke_atomic_store_relaxed(&ioke_sha256_backend_override, backend);
     } else {
-        atomic_store_explicit(&ioke_sha256_backend_override, IOKE_SHA256_BACKEND_AUTO, memory_order_relaxed);
+        ioke_atomic_store_relaxed(&ioke_sha256_backend_override, IOKE_SHA256_BACKEND_AUTO);
     }
 }
 
@@ -481,7 +492,7 @@ int ioke_sha256_backend_available(int backend) {
 }
 
 const char* ioke_sha256_backend_name(void) {
-    const int requested = atomic_load_explicit(&ioke_sha256_backend_override, memory_order_relaxed);
+    const int requested = ioke_atomic_load_relaxed(&ioke_sha256_backend_override);
     if (requested == IOKE_SHA256_BACKEND_LEGACY) {
         return "legacy";
     }
