@@ -515,7 +515,7 @@ void test_api_version_and_recover() {
 void test_stage2_metadata_and_utils() {
     EXPECT_EQ(geo_init(), GEO_OK);
     EXPECT_EQ(geo_api_version(), static_cast<uint32_t>(LIBGEO_API_VERSION));
-    EXPECT_TRUE(std::strcmp(geo_version_string(), "0.2.0") == 0);
+    EXPECT_TRUE(std::strcmp(geo_version_string(), "0.3.0") == 0);
     EXPECT_EQ(geo_max_signature_size(), static_cast<size_t>(LIBGEO_MAX_SIGNATURE_SIZE));
     EXPECT_EQ(geo_max_raw_tx_size(), static_cast<size_t>(LIBGEO_MAX_TX_SIZE));
     EXPECT_EQ(geo_public_key_size(), static_cast<size_t>(LIBGEO_PUBLIC_KEY_LEN));
@@ -786,6 +786,223 @@ void test_stage2_multithreaded_stress() {
     EXPECT_EQ(thread_failures.load(), 0);
 }
 
+void test_libgeo_1_2_streaming_sha256() {
+    geo_sha256_ctx_t* ctx = nullptr;
+    EXPECT_EQ(geo_sha256_new(&ctx), GEO_OK);
+    EXPECT_TRUE(ctx != nullptr);
+
+    const std::string part1 = "WORLD IN ";
+    const std::string part2 = "YOUR HAND";
+    const std::string full = part1 + part2;
+    EXPECT_EQ(geo_sha256_update(ctx, reinterpret_cast<const uint8_t*>(part1.data()), part1.size()), GEO_OK);
+    EXPECT_EQ(geo_sha256_update(ctx, nullptr, 0), GEO_OK);
+    EXPECT_EQ(geo_sha256_update(ctx, reinterpret_cast<const uint8_t*>(part2.data()), part2.size()), GEO_OK);
+
+    uint8_t stream_hash[32] = {0};
+    uint8_t oneshot_hash[32] = {0};
+    EXPECT_EQ(geo_sha256_final(ctx, stream_hash), GEO_OK);
+    EXPECT_EQ(geo_sha256(reinterpret_cast<const uint8_t*>(full.data()), full.size(), oneshot_hash), GEO_OK);
+    EXPECT_TRUE(std::memcmp(stream_hash, oneshot_hash, 32) == 0);
+
+    // Context is reset and reusable after geo_sha256_final
+    const std::string abc = "abc";
+    uint8_t abc_stream[32] = {0};
+    uint8_t abc_oneshot[32] = {0};
+    EXPECT_EQ(geo_sha256_update(ctx, reinterpret_cast<const uint8_t*>(abc.data()), abc.size()), GEO_OK);
+    EXPECT_EQ(geo_sha256_final(ctx, abc_stream), GEO_OK);
+    EXPECT_EQ(geo_sha256(reinterpret_cast<const uint8_t*>(abc.data()), abc.size(), abc_oneshot), GEO_OK);
+    EXPECT_TRUE(std::memcmp(abc_stream, abc_oneshot, 32) == 0);
+
+    geo_sha256_free(ctx);
+}
+
+void test_libgeo_1_2_message_and_nft_payload_signing() {
+    const auto sk0 = make_seed(41);
+    const std::string addr0 = derive_addr(sk0);
+    EXPECT_TRUE(!addr0.empty());
+
+    const std::string msg = "WORLD IN YOUR HAND\nSign in with GeoCoin address: " + addr0 + "\nNonce: deadbeef";
+    std::array<uint8_t, 4096> sig{};
+    size_t sig_len = 0;
+    EXPECT_EQ(
+        geo_sign_message(
+            reinterpret_cast<const uint8_t*>(msg.data()), msg.size(),
+            sk0.data(), sk0.size(),
+            sig.data(), sig.size(), &sig_len
+        ),
+        GEO_OK
+    );
+    EXPECT_TRUE(sig_len > 10);
+
+    int valid = 0;
+    EXPECT_EQ(
+        geo_verify_message(
+            reinterpret_cast<const uint8_t*>(msg.data()), msg.size(),
+            sig.data(), sig_len, &valid
+        ),
+        GEO_OK
+    );
+    EXPECT_EQ(valid, 1);
+
+    char recovered[LIBGEO_ADDRESS_MAX_LEN] = {0};
+    EXPECT_EQ(
+        geo_recover_message_signer(
+            reinterpret_cast<const uint8_t*>(msg.data()), msg.size(),
+            sig.data(), sig_len, recovered, sizeof(recovered)
+        ),
+        GEO_OK
+    );
+    EXPECT_TRUE(addr0 == recovered);
+
+    // Must match exact GeoCoin RPC prefix framing
+    const std::string prefix = "GeoCoin Signed Message:\n";
+    std::vector<uint8_t> framed(prefix.begin(), prefix.end());
+    const uint32_t mlen = static_cast<uint32_t>(msg.size());
+    framed.push_back(static_cast<uint8_t>(mlen & 0xFFu));
+    framed.push_back(static_cast<uint8_t>((mlen >> 8) & 0xFFu));
+    framed.push_back(static_cast<uint8_t>((mlen >> 16) & 0xFFu));
+    framed.push_back(static_cast<uint8_t>((mlen >> 24) & 0xFFu));
+    framed.insert(framed.end(), msg.begin(), msg.end());
+    uint8_t framed_digest[32] = {0};
+    EXPECT_EQ(geo_sha256(framed.data(), framed.size(), framed_digest), GEO_OK);
+    int digest_ok = 0;
+    EXPECT_EQ(geo_verify_signed_message(framed_digest, sig.data(), sig_len, &digest_ok), GEO_OK);
+    EXPECT_EQ(digest_ok, 1);
+
+    // Oversized message (> 64 KiB) rejected
+    std::vector<uint8_t> huge(LIBGEO_MAX_SIGNED_MESSAGE_LEN + 1u, 'x');
+    EXPECT_EQ(
+        geo_sign_message(huge.data(), huge.size(), sk0.data(), sk0.size(), sig.data(), sig.size(), &sig_len),
+        GEO_ERR_INVALID_ARG
+    );
+
+    // Raw NFT payload signing MUST NOT verify under prefixed geo_verify_message
+    const std::vector<uint8_t> payload(msg.begin(), msg.end());
+    size_t nft_sig_len = 0;
+    EXPECT_EQ(
+        geo_sign_nft_payload(payload.data(), payload.size(), sk0.data(), sk0.size(), sig.data(), sig.size(), &nft_sig_len),
+        GEO_OK
+    );
+    int nft_ok = 0;
+    EXPECT_EQ(geo_verify_nft_payload_signature(payload.data(), payload.size(), sig.data(), nft_sig_len, &nft_ok), GEO_OK);
+    EXPECT_EQ(nft_ok, 1);
+    int cross_ok = 1;
+    EXPECT_EQ(geo_verify_message(payload.data(), payload.size(), sig.data(), nft_sig_len, &cross_ok), GEO_OK);
+    EXPECT_EQ(cross_ok, 0);
+    std::memset(recovered, 0, sizeof(recovered));
+    EXPECT_EQ(geo_recover_nft_payload_signer(payload.data(), payload.size(), sig.data(), nft_sig_len, recovered, sizeof(recovered)), GEO_OK);
+    EXPECT_TRUE(addr0 == recovered);
+}
+
+void test_libgeo_1_2_nft_tx_helpers() {
+    const auto sk0 = make_seed(51);
+    const auto sk1 = make_seed(52);
+    const std::string from_addr = derive_addr(sk0);
+    const std::string to_addr = derive_addr(sk1);
+    const auto nft_id = make_seed(99);
+
+    TxGuard tx;
+    EXPECT_EQ(geo_nft_tx_new_transfer(nft_id.data(), from_addr.c_str(), to_addr.c_str(), 5000, 1700001234ULL, &tx.tx), GEO_OK);
+    EXPECT_TRUE(tx.tx != nullptr);
+
+    // Wrong key MUST be rejected before signing
+    EXPECT_EQ(geo_nft_tx_sign_inplace(tx.tx, sk1.data(), sk1.size()), GEO_ERR_INVALID_ARG);
+
+    // Inspect JSON exposes exact signing intent
+    size_t json_len = 0;
+    EXPECT_EQ(geo_nft_tx_inspect_json(tx.tx, nullptr, 0, &json_len), GEO_ERR_BUFFER_TOO_SMALL);
+    EXPECT_TRUE(json_len > 20);
+    std::vector<char> json_buf(json_len);
+    EXPECT_EQ(geo_nft_tx_inspect_json(tx.tx, json_buf.data(), json_buf.size(), &json_len), GEO_OK);
+    const std::string json_str(json_buf.data());
+    EXPECT_TRUE(json_str.find("\"nft_transfer\"") != std::string::npos);
+    EXPECT_TRUE(json_str.find(from_addr) != std::string::npos);
+    EXPECT_TRUE(json_str.find(to_addr) != std::string::npos);
+    EXPECT_TRUE(json_str.find("5000") != std::string::npos);
+
+    // Extract payload, sign externally, attach, verify
+    size_t pay_len = 0;
+    EXPECT_EQ(geo_nft_tx_get_payload_to_sign(tx.tx, nullptr, 0, &pay_len), GEO_ERR_BUFFER_TOO_SMALL);
+    std::vector<uint8_t> pay(pay_len);
+    EXPECT_EQ(geo_nft_tx_get_payload_to_sign(tx.tx, pay.data(), pay.size(), &pay_len), GEO_OK);
+
+    std::array<uint8_t, 4096> sig{};
+    size_t sig_len = 0;
+    EXPECT_EQ(geo_sign_nft_payload(pay.data(), pay.size(), sk0.data(), sk0.size(), sig.data(), sig.size(), &sig_len), GEO_OK);
+    EXPECT_EQ(geo_nft_tx_set_signature(tx.tx, sig.data(), sig_len), GEO_OK);
+
+    int ok = 0;
+    EXPECT_EQ(geo_nft_tx_verify_signature(tx.tx, &ok), GEO_OK);
+    EXPECT_EQ(ok, 1);
+
+    // Round-trip via serialize/deserialize
+    const std::vector<uint8_t> raw = serialize_tx(tx.tx);
+    EXPECT_TRUE(!raw.empty());
+    TxGuard rt;
+    EXPECT_EQ(geo_tx_deserialize(raw.data(), raw.size(), &rt.tx), GEO_OK);
+    ok = 0;
+    EXPECT_EQ(geo_nft_tx_verify_signature(rt.tx, &ok), GEO_OK);
+    EXPECT_EQ(ok, 1);
+
+    // Burn tx offline build + in-place sign + verify
+    TxGuard burn;
+    EXPECT_EQ(geo_nft_tx_new_burn(nft_id.data(), from_addr.c_str(), 1000, 1700001235ULL, &burn.tx), GEO_OK);
+    EXPECT_EQ(geo_nft_tx_sign_inplace(burn.tx, sk0.data(), sk0.size()), GEO_OK);
+    ok = 0;
+    EXPECT_EQ(geo_nft_tx_verify_signature(burn.tx, &ok), GEO_OK);
+    EXPECT_EQ(ok, 1);
+
+    // Reject same from == to
+    geo_tx_t* bad = nullptr;
+    EXPECT_EQ(geo_nft_tx_new_transfer(nft_id.data(), from_addr.c_str(), from_addr.c_str(), 500, 1, &bad), GEO_ERR_INVALID_ARG);
+    EXPECT_TRUE(bad == nullptr);
+}
+
+void test_libgeo_1_2_geometry() {
+    // Small WGS84 square around Moscow (~100m x 100m)
+    const char* native_json =
+        "{\"parts\":[{\"exterior\":["
+        "{\"lat_ndeg\":55755000000,\"lon_ndeg\":37617000000},"
+        "{\"lat_ndeg\":55755000000,\"lon_ndeg\":37618600000},"
+        "{\"lat_ndeg\":55755900000,\"lon_ndeg\":37618600000},"
+        "{\"lat_ndeg\":55755900000,\"lon_ndeg\":37617000000}"
+        "],\"holes\":[]}]}";
+
+    int is_valid = 0;
+    double area = 0.0;
+    double perim = 0.0;
+    char err[512] = {0};
+    EXPECT_EQ(geo_geometry_analyze_json(native_json, &is_valid, &area, &perim, err, sizeof(err)), GEO_OK);
+    EXPECT_EQ(is_valid, 1);
+    EXPECT_TRUE(area > 9000.0 && area < 11000.0);
+    EXPECT_TRUE(perim > 380.0 && perim < 420.0);
+
+    // Convert native -> GeoJSON -> analyze GeoJSON -> native
+    size_t needed = 0;
+    EXPECT_EQ(geo_geometry_convert_json(native_json, 1, 1.0, nullptr, 0, &needed), GEO_ERR_BUFFER_TOO_SMALL);
+    std::vector<char> geojson_buf(needed);
+    EXPECT_EQ(geo_geometry_convert_json(native_json, 1, 1.0, geojson_buf.data(), geojson_buf.size(), &needed), GEO_OK);
+
+    int gj_valid = 0;
+    double gj_area = 0.0;
+    double gj_perim = 0.0;
+    EXPECT_EQ(geo_geometry_analyze_json(geojson_buf.data(), &gj_valid, &gj_area, &gj_perim, err, sizeof(err)), GEO_OK);
+    EXPECT_EQ(gj_valid, 1);
+    EXPECT_TRUE(gj_area > 9000.0 && gj_area < 11000.0);
+
+    // Invalid geometry (too few vertices) returns is_valid=0 and JSON error
+    const char* bad_geom =
+        "{\"parts\":[{\"exterior\":["
+        "{\"lat_ndeg\":55755000000,\"lon_ndeg\":37617000000},"
+        "{\"lat_ndeg\":55755900000,\"lon_ndeg\":37618600000}"
+        "],\"holes\":[]}]}";
+    int bad_valid = 1;
+    err[0] = '\0';
+    EXPECT_EQ(geo_geometry_analyze_json(bad_geom, &bad_valid, nullptr, nullptr, err, sizeof(err)), GEO_OK);
+    EXPECT_EQ(bad_valid, 0);
+    EXPECT_TRUE(err[0] == '{');
+}
+
 }  // namespace
 
 int main() {
@@ -798,6 +1015,10 @@ int main() {
     test_stage2_keys_and_pubkey_derivation();
     test_stage2_tx_getters_and_fees();
     test_stage2_multithreaded_stress();
+    test_libgeo_1_2_streaming_sha256();
+    test_libgeo_1_2_message_and_nft_payload_signing();
+    test_libgeo_1_2_nft_tx_helpers();
+    test_libgeo_1_2_geometry();
 
     if (g_failures != 0) {
         std::cerr << "test_libgeo: " << g_failures << " failure(s)\n";

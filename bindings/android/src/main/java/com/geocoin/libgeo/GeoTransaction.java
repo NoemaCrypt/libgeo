@@ -70,6 +70,38 @@ public final class GeoTransaction implements AutoCloseable {
         return new GeoTransaction(ptr);
     }
 
+    public static GeoTransaction createNftTransfer(
+        byte[] nftId32,
+        String fromAddress,
+        String toAddress,
+        long feeAngles,
+        long timestamp
+    ) {
+        Objects.requireNonNull(nftId32, "nftId32");
+        Objects.requireNonNull(fromAddress, "fromAddress");
+        Objects.requireNonNull(toAddress, "toAddress");
+        long ptr = nativeNewNftTransfer(nftId32, fromAddress, toAddress, feeAngles, timestamp);
+        if (ptr == 0L) {
+            throw new IllegalArgumentException("Failed to create NFT transfer tx: " + LibGeo.lastError());
+        }
+        return new GeoTransaction(ptr);
+    }
+
+    public static GeoTransaction createNftBurn(
+        byte[] nftId32,
+        String ownerAddress,
+        long feeAngles,
+        long timestamp
+    ) {
+        Objects.requireNonNull(nftId32, "nftId32");
+        Objects.requireNonNull(ownerAddress, "ownerAddress");
+        long ptr = nativeNewNftBurn(nftId32, ownerAddress, feeAngles, timestamp);
+        if (ptr == 0L) {
+            throw new IllegalArgumentException("Failed to create NFT burn tx: " + LibGeo.lastError());
+        }
+        return new GeoTransaction(ptr);
+    }
+
     private long requireHandle() {
         if (handle == 0L) {
             throw new IllegalStateException("GeoTransaction is closed");
@@ -223,6 +255,40 @@ public final class GeoTransaction implements AutoCloseable {
         return nativeVerifyInput(requireHandle(), inputIndex);
     }
 
+    public synchronized byte[] getNftPayloadToSign() {
+        byte[] payload = nativeGetNftPayloadToSign(requireHandle());
+        if (payload == null) {
+            throw new IllegalStateException("getNftPayloadToSign failed: " + LibGeo.lastError());
+        }
+        return payload;
+    }
+
+    public synchronized void setNftSignature(byte[] signature) {
+        Objects.requireNonNull(signature, "signature");
+        if (!nativeSetNftSignature(requireHandle(), signature)) {
+            throw new IllegalArgumentException("setNftSignature failed: " + LibGeo.lastError());
+        }
+    }
+
+    public synchronized void signNftInplace(byte[] privateKey32) {
+        Objects.requireNonNull(privateKey32, "privateKey32");
+        if (!nativeSignNftInplace(requireHandle(), privateKey32)) {
+            throw new IllegalArgumentException("signNftInplace failed: " + LibGeo.lastError());
+        }
+    }
+
+    public synchronized boolean verifyNftSignature() {
+        return nativeVerifyNftSignature(requireHandle());
+    }
+
+    public synchronized String inspectNftJson() {
+        String json = nativeInspectNftJson(requireHandle());
+        if (json == null) {
+            throw new IllegalStateException("inspectNftJson failed: " + LibGeo.lastError());
+        }
+        return json;
+    }
+
     @Override
     public synchronized void close() {
         long ptr = handle;
@@ -255,4 +321,11 @@ public final class GeoTransaction implements AutoCloseable {
     private static native byte[] nativeSigningHash(long handle);
     private static native boolean nativeVerify(long handle);
     private static native boolean nativeVerifyInput(long handle, long inputIndex);
+    private static native long nativeNewNftTransfer(byte[] nftId32, String fromAddress, String toAddress, long feeAngles, long timestamp);
+    private static native long nativeNewNftBurn(byte[] nftId32, String ownerAddress, long feeAngles, long timestamp);
+    private static native byte[] nativeGetNftPayloadToSign(long handle);
+    private static native boolean nativeSetNftSignature(long handle, byte[] signature);
+    private static native boolean nativeSignNftInplace(long handle, byte[] privateKey32);
+    private static native boolean nativeVerifyNftSignature(long handle);
+    private static native String nativeInspectNftJson(long handle);
 }

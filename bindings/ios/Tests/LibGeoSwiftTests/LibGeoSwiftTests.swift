@@ -12,7 +12,7 @@ final class LibGeoSwiftTests: XCTestCase {
 
     func testMetadataAndSha256() throws {
         XCTAssertEqual(LibGeo.apiVersion, 1)
-        XCTAssertEqual(LibGeo.versionString, "0.2.0")
+        XCTAssertEqual(LibGeo.versionString, "0.3.0")
         try LibGeo.initialize()
         XCTAssertGreaterThan(LibGeo.maxSignatureSize, 100)
         XCTAssertEqual(LibGeo.maxRawTxSize, 100_000)
@@ -95,5 +95,59 @@ final class LibGeoSwiftTests: XCTestCase {
         let rt = try GeoTransaction.deserialize(rawSigned)
         XCTAssertTrue(try rt.verify())
         XCTAssertEqual(try rt.hash(), txHash)
+    }
+
+    func testLibGeo12MobileAnchors() throws {
+        // Streaming SHA-256
+        let sha = try GeoSha256()
+        try sha.update(Data("ab".utf8))
+        try sha.update(Data("c".utf8))
+        XCTAssertEqual(try sha.finalize(), try LibGeo.sha256(Data("abc".utf8)))
+
+        let sk0 = makeSeed(1)
+        let sk1 = makeSeed(2)
+        let addr0 = try LibGeo.deriveAddress(privateKey32: sk0)
+        let addr1 = try LibGeo.deriveAddress(privateKey32: sk1)
+
+        // Prefixed message signing vs raw NFT payload signing
+        let authMsg = Data("WORLD IN YOUR HAND\nSign in".utf8)
+        let authSig = try LibGeo.signMessage(authMsg, privateKey32: sk0)
+        XCTAssertTrue(try LibGeo.verifyMessage(authMsg, signature: authSig))
+        XCTAssertEqual(try LibGeo.recoverMessageSigner(authMsg, signature: authSig), addr0)
+
+        let nftPaySig = try LibGeo.signNftPayload(authMsg, privateKey32: sk0)
+        XCTAssertTrue(try LibGeo.verifyNftPayloadSignature(authMsg, signature: nftPaySig))
+        XCTAssertFalse(try LibGeo.verifyMessage(authMsg, signature: nftPaySig))
+        XCTAssertEqual(try LibGeo.recoverNftPayloadSigner(authMsg, signature: nftPaySig), addr0)
+
+        // Offline NFT transfer/burn
+        let nftId = makeSeed(99)
+        let tr = try GeoTransaction.nftTransfer(nftId32: nftId, from: addr0, to: addr1, feeAngles: 5000, timestamp: 1_700_001_234)
+        let intent = try tr.inspectNftJSON()
+        XCTAssertTrue(intent.contains("\"nft_transfer\""))
+        XCTAssertTrue(intent.contains(addr1))
+        let payload = try tr.nftPayloadToSign()
+        try tr.setNftSignature(try LibGeo.signNftPayload(payload, privateKey32: sk0))
+        XCTAssertTrue(try tr.verifyNftSignature())
+
+        let burn = try GeoTransaction.nftBurn(nftId32: nftId, owner: addr0, feeAngles: 1000, timestamp: 1_700_001_235)
+        try burn.signNftInplace(privateKey32: sk0)
+        XCTAssertTrue(try burn.verifyNftSignature())
+
+        // Offline WGS84 geometry analyze + convert
+        let nativeGeom = """
+        {"parts":[{"exterior":[
+        {"lat_ndeg":55755000000,"lon_ndeg":37617000000},
+        {"lat_ndeg":55755000000,"lon_ndeg":37618600000},
+        {"lat_ndeg":55755900000,"lon_ndeg":37618600000},
+        {"lat_ndeg":55755900000,"lon_ndeg":37617000000}
+        ],"holes":[]}]}
+        """
+        let analysis = try LibGeo.geometryAnalyzeJSON(nativeGeom)
+        XCTAssertTrue(analysis.isValid)
+        XCTAssertGreaterThan(analysis.areaSqM, 9000)
+        let geoJSON = try LibGeo.geometryConvertJSON(nativeGeom, toGeoJSON: true)
+        XCTAssertTrue(geoJSON.contains("\"Polygon\""))
+        XCTAssertTrue(try LibGeo.geometryAnalyzeJSON(geoJSON).isValid)
     }
 }

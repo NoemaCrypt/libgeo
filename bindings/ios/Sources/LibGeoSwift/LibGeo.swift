@@ -397,6 +397,217 @@ public enum LibGeo {
         }
         return String(cString: ptr)
     }
+
+    public static func signMessage(_ message: Data, privateKey32: Data) throws -> Data {
+        guard message.count <= Int(LIBGEO_MAX_SIGNED_MESSAGE_LEN) else {
+            throw GeoError.invalidInput("message exceeds LIBGEO_MAX_SIGNED_MESSAGE_LEN")
+        }
+        guard privateKey32.count == Int(LIBGEO_PRIVATE_KEY_LEN) else {
+            throw GeoError.invalidInput("privateKey32 must be 32 bytes")
+        }
+        var sig = [UInt8](repeating: 0, count: maxSignatureSize)
+        var written: Int = 0
+        let code = message.withUnsafeBytes { mptr in
+            privateKey32.withUnsafeBytes { kptr in
+                geo_sign_message(
+                    mptr.bindMemory(to: UInt8.self).baseAddress,
+                    message.count,
+                    kptr.bindMemory(to: UInt8.self).baseAddress,
+                    privateKey32.count,
+                    &sig,
+                    sig.count,
+                    &written
+                )
+            }
+        }
+        try checkStatus(code)
+        return Data(sig.prefix(written))
+    }
+
+    public static func verifyMessage(_ message: Data, signature: Data) throws -> Bool {
+        var valid: Int32 = 0
+        let code = message.withUnsafeBytes { mptr in
+            signature.withUnsafeBytes { sptr in
+                geo_verify_message(
+                    mptr.bindMemory(to: UInt8.self).baseAddress,
+                    message.count,
+                    sptr.bindMemory(to: UInt8.self).baseAddress,
+                    signature.count,
+                    &valid
+                )
+            }
+        }
+        try checkStatus(code)
+        return valid != 0
+    }
+
+    public static func recoverMessageSigner(_ message: Data, signature: Data) throws -> String {
+        var out = [CChar](repeating: 0, count: Int(LIBGEO_ADDRESS_MAX_LEN))
+        let code = message.withUnsafeBytes { mptr in
+            signature.withUnsafeBytes { sptr in
+                geo_recover_message_signer(
+                    mptr.bindMemory(to: UInt8.self).baseAddress,
+                    message.count,
+                    sptr.bindMemory(to: UInt8.self).baseAddress,
+                    signature.count,
+                    &out,
+                    out.count
+                )
+            }
+        }
+        try checkStatus(code)
+        return String(cString: out)
+    }
+
+    public static func signNftPayload(_ payload: Data, privateKey32: Data) throws -> Data {
+        guard privateKey32.count == Int(LIBGEO_PRIVATE_KEY_LEN) else {
+            throw GeoError.invalidInput("privateKey32 must be 32 bytes")
+        }
+        var sig = [UInt8](repeating: 0, count: maxSignatureSize)
+        var written: Int = 0
+        let code = payload.withUnsafeBytes { pptr in
+            privateKey32.withUnsafeBytes { kptr in
+                geo_sign_nft_payload(
+                    pptr.bindMemory(to: UInt8.self).baseAddress,
+                    payload.count,
+                    kptr.bindMemory(to: UInt8.self).baseAddress,
+                    privateKey32.count,
+                    &sig,
+                    sig.count,
+                    &written
+                )
+            }
+        }
+        try checkStatus(code)
+        return Data(sig.prefix(written))
+    }
+
+    public static func verifyNftPayloadSignature(_ payload: Data, signature: Data) throws -> Bool {
+        var valid: Int32 = 0
+        let code = payload.withUnsafeBytes { pptr in
+            signature.withUnsafeBytes { sptr in
+                geo_verify_nft_payload_signature(
+                    pptr.bindMemory(to: UInt8.self).baseAddress,
+                    payload.count,
+                    sptr.bindMemory(to: UInt8.self).baseAddress,
+                    signature.count,
+                    &valid
+                )
+            }
+        }
+        try checkStatus(code)
+        return valid != 0
+    }
+
+    public static func recoverNftPayloadSigner(_ payload: Data, signature: Data) throws -> String {
+        var out = [CChar](repeating: 0, count: Int(LIBGEO_ADDRESS_MAX_LEN))
+        let code = payload.withUnsafeBytes { pptr in
+            signature.withUnsafeBytes { sptr in
+                geo_recover_nft_payload_signer(
+                    pptr.bindMemory(to: UInt8.self).baseAddress,
+                    payload.count,
+                    sptr.bindMemory(to: UInt8.self).baseAddress,
+                    signature.count,
+                    &out,
+                    out.count
+                )
+            }
+        }
+        try checkStatus(code)
+        return String(cString: out)
+    }
+
+    public static func geometryAnalyzeJSON(_ geometryJSON: String) throws -> GeometryAnalysis {
+        var valid: Int32 = 0
+        var area: Double = 0
+        var perimeter: Double = 0
+        var err = [CChar](repeating: 0, count: 1024)
+        let code = geometryJSON.withCString { cstr in
+            geo_geometry_analyze_json(cstr, &valid, &area, &perimeter, &err, err.count)
+        }
+        try checkStatus(code)
+        return GeometryAnalysis(
+            isValid: valid != 0,
+            areaSqM: area,
+            perimeterM: perimeter,
+            errorJSON: String(cString: err)
+        )
+    }
+
+    public static func geometryConvertJSON(
+        _ inputJSON: String,
+        toGeoJSON: Bool,
+        toleranceM: Double = 1.0
+    ) throws -> String {
+        var needed: Int = 0
+        let probe = inputJSON.withCString { cstr in
+            geo_geometry_convert_json(cstr, toGeoJSON ? 1 : 0, toleranceM, nil, 0, &needed)
+        }
+        if probe != GEO_ERR_BUFFER_TOO_SMALL {
+            try checkStatus(probe)
+        }
+        var out = [CChar](repeating: 0, count: needed)
+        var written: Int = 0
+        let code = inputJSON.withCString { cstr in
+            geo_geometry_convert_json(cstr, toGeoJSON ? 1 : 0, toleranceM, &out, out.count, &written)
+        }
+        try checkStatus(code)
+        return String(cString: out)
+    }
+}
+
+public struct GeometryAnalysis: Equatable {
+    public let isValid: Bool
+    public let areaSqM: Double
+    public let perimeterM: Double
+    public let errorJSON: String
+}
+
+/// Reusable streaming SHA-256 context (e.g. for hashing large photo files).
+public final class GeoSha256 {
+    private var handle: OpaquePointer?
+
+    public init() throws {
+        var ptr: OpaquePointer?
+        try checkStatus(geo_sha256_new(&ptr))
+        guard let valid = ptr else {
+            throw GeoError.failed(code: Int32(GEO_ERR_INTERNAL.rawValue), message: LibGeo.lastError())
+        }
+        self.handle = valid
+    }
+
+    deinit {
+        if let ptr = handle {
+            geo_sha256_free(ptr)
+            handle = nil
+        }
+    }
+
+    public func update(_ data: Data) throws {
+        guard let ctx = handle else {
+            throw GeoError.invalidInput("GeoSha256 is closed")
+        }
+        let code = data.withUnsafeBytes { ptr in
+            geo_sha256_update(ctx, ptr.bindMemory(to: UInt8.self).baseAddress, data.count)
+        }
+        try checkStatus(code)
+    }
+
+    public func finalize() throws -> Data {
+        guard let ctx = handle else {
+            throw GeoError.invalidInput("GeoSha256 is closed")
+        }
+        var out = [UInt8](repeating: 0, count: Int(LIBGEO_HASH32_LEN))
+        try checkStatus(geo_sha256_final(ctx, &out))
+        return Data(out)
+    }
+
+    public func close() {
+        if let ptr = handle {
+            handle = nil
+            geo_sha256_free(ptr)
+        }
+    }
 }
 
 /// Safe RAII wrapper around an opaque native `geo_tx_t*` handle.
@@ -640,5 +851,120 @@ public final class GeoTransaction {
         var valid: Int32 = 0
         try checkStatus(geo_tx_verify_input(tx, inputIndex, &valid))
         return valid != 0
+    }
+
+    public static func nftTransfer(
+        nftId32: Data,
+        from: String,
+        to: String,
+        feeAngles: Int64,
+        timestamp: UInt64
+    ) throws -> GeoTransaction {
+        guard nftId32.count == Int(LIBGEO_HASH32_LEN) else {
+            throw GeoError.invalidInput("nftId32 must be 32 bytes")
+        }
+        var ptr: OpaquePointer?
+        let code = nftId32.withUnsafeBytes { idPtr in
+            from.withCString { fromC in
+                to.withCString { toC in
+                    geo_nft_tx_new_transfer(
+                        idPtr.bindMemory(to: UInt8.self).baseAddress,
+                        fromC,
+                        toC,
+                        feeAngles,
+                        timestamp,
+                        &ptr
+                    )
+                }
+            }
+        }
+        try checkStatus(code)
+        guard let valid = ptr else {
+            throw GeoError.failed(code: Int32(GEO_ERR_INTERNAL.rawValue), message: LibGeo.lastError())
+        }
+        return GeoTransaction(rawHandle: valid)
+    }
+
+    public static func nftBurn(
+        nftId32: Data,
+        owner: String,
+        feeAngles: Int64,
+        timestamp: UInt64
+    ) throws -> GeoTransaction {
+        guard nftId32.count == Int(LIBGEO_HASH32_LEN) else {
+            throw GeoError.invalidInput("nftId32 must be 32 bytes")
+        }
+        var ptr: OpaquePointer?
+        let code = nftId32.withUnsafeBytes { idPtr in
+            owner.withCString { ownerC in
+                geo_nft_tx_new_burn(
+                    idPtr.bindMemory(to: UInt8.self).baseAddress,
+                    ownerC,
+                    feeAngles,
+                    timestamp,
+                    &ptr
+                )
+            }
+        }
+        try checkStatus(code)
+        guard let valid = ptr else {
+            throw GeoError.failed(code: Int32(GEO_ERR_INTERNAL.rawValue), message: LibGeo.lastError())
+        }
+        return GeoTransaction(rawHandle: valid)
+    }
+
+    public func nftPayloadToSign() throws -> Data {
+        let tx = try requireHandle()
+        var needed: Int = 0
+        let probe = geo_nft_tx_get_payload_to_sign(tx, nil, 0, &needed)
+        if probe == GEO_OK && needed == 0 {
+            return Data()
+        }
+        if probe != GEO_ERR_BUFFER_TOO_SMALL {
+            try checkStatus(probe)
+        }
+        var out = [UInt8](repeating: 0, count: needed)
+        var written: Int = 0
+        try checkStatus(geo_nft_tx_get_payload_to_sign(tx, &out, out.count, &written))
+        return Data(out.prefix(written))
+    }
+
+    public func setNftSignature(_ signature: Data) throws {
+        let tx = try requireHandle()
+        let code = signature.withUnsafeBytes { sptr in
+            geo_nft_tx_set_signature(tx, sptr.bindMemory(to: UInt8.self).baseAddress, signature.count)
+        }
+        try checkStatus(code)
+    }
+
+    public func signNftInplace(privateKey32: Data) throws {
+        guard privateKey32.count == Int(LIBGEO_PRIVATE_KEY_LEN) else {
+            throw GeoError.invalidInput("privateKey32 must be 32 bytes")
+        }
+        let tx = try requireHandle()
+        let code = privateKey32.withUnsafeBytes { kptr in
+            geo_nft_tx_sign_inplace(tx, kptr.bindMemory(to: UInt8.self).baseAddress, privateKey32.count)
+        }
+        try checkStatus(code)
+    }
+
+    public func verifyNftSignature() throws -> Bool {
+        let tx = try requireHandle()
+        var valid: Int32 = 0
+        try checkStatus(geo_nft_tx_verify_signature(tx, &valid))
+        return valid != 0
+    }
+
+    public func inspectNftJSON() throws -> String {
+        let tx = try requireHandle()
+        var needed: Int = 0
+        let probe = geo_nft_tx_inspect_json(tx, nil, 0, &needed)
+        if probe != GEO_ERR_BUFFER_TOO_SMALL {
+            try checkStatus(probe)
+        }
+        var out = [CChar](repeating: 0, count: needed)
+        var written: Int = 0
+        try checkStatus(geo_nft_tx_inspect_json(tx, &out, out.count, &written))
+        return String(cString: out)
     }
 }

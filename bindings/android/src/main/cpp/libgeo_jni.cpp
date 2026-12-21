@@ -1432,3 +1432,502 @@ Java_com_geocoin_libgeo_GeoTransaction_nativeVerifyInput(JNIEnv*, jclass, jlong 
         return JNI_FALSE;
     }
 }
+
+
+// === LIBGEO_1.2 JNI bindings (streaming SHA-256, message/NFT signing, NFT tx, geometry) ===
+
+namespace {
+
+geo_sha256_ctx_t* to_sha(jlong handle) noexcept {
+    return reinterpret_cast<geo_sha256_ctx_t*>(static_cast<uintptr_t>(handle));
+}
+
+jlong from_sha(geo_sha256_ctx_t* ctx) noexcept {
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(ctx));
+}
+
+constexpr size_t kMaxGeometryJsonLen = 256u * 1024u;
+
+}  // namespace
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_geocoin_libgeo_LibGeo_nativeSha256New(JNIEnv*, jclass) {
+    try {
+        clear_jni_error();
+        geo_sha256_ctx_t* ctx = nullptr;
+        if (geo_sha256_new(&ctx) != GEO_OK || ctx == nullptr) {
+            return 0;
+        }
+        return from_sha(ctx);
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return 0;
+    }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_geocoin_libgeo_LibGeo_nativeSha256Update(JNIEnv* env, jclass, jlong handle, jbyteArray data, jint offset, jint length) {
+    try {
+        clear_jni_error();
+        if (handle == 0 || offset < 0 || length < 0) {
+            set_jni_error("invalid sha256 update argument");
+            return JNI_FALSE;
+        }
+        if (length == 0) {
+            return JNI_TRUE;
+        }
+        if (env == nullptr || data == nullptr) {
+            set_jni_error("data is null");
+            return JNI_FALSE;
+        }
+        const jsize total = env->GetArrayLength(data);
+        if (offset > total || length > total - offset) {
+            set_jni_error("offset/length out of bounds");
+            return JNI_FALSE;
+        }
+        std::vector<uint8_t> buf(static_cast<size_t>(length));
+        env->GetByteArrayRegion(data, offset, length, reinterpret_cast<jbyte*>(buf.data()));
+        if (env->ExceptionCheck()) {
+            set_jni_error("failed to read data array");
+            return JNI_FALSE;
+        }
+        return (geo_sha256_update(to_sha(handle), buf.data(), buf.size()) == GEO_OK) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return JNI_FALSE;
+    }
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_geocoin_libgeo_LibGeo_nativeSha256Final(JNIEnv* env, jclass, jlong handle) {
+    try {
+        clear_jni_error();
+        if (env == nullptr || handle == 0) {
+            set_jni_error("sha256 handle is closed");
+            return nullptr;
+        }
+        uint8_t out[kDigestLen] = {0};
+        if (geo_sha256_final(to_sha(handle), out) != GEO_OK) {
+            return nullptr;
+        }
+        return vec_to_jbytearray(env, out, sizeof(out));
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return nullptr;
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_geocoin_libgeo_LibGeo_nativeSha256Free(JNIEnv*, jclass, jlong handle) {
+    if (handle != 0) {
+        geo_sha256_free(to_sha(handle));
+    }
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_geocoin_libgeo_LibGeo_nativeSignMessage(JNIEnv* env, jclass, jbyteArray message, jbyteArray private_key) {
+    try {
+        clear_jni_error();
+        if (env == nullptr || message == nullptr || private_key == nullptr) {
+            set_jni_error("message/private_key is null");
+            return nullptr;
+        }
+        std::vector<uint8_t> msg;
+        std::vector<uint8_t> sk;
+        ScopedBytesWiper wipe_sk{sk};
+        if (!jbytearray_to_vec_bounded(env, message, 0, LIBGEO_MAX_SIGNED_MESSAGE_LEN, msg, "message")) {
+            return nullptr;
+        }
+        if (!jbytearray_to_vec_bounded(env, private_key, kPrivateKeyLen, kPrivateKeyLen, sk, "private_key")) {
+            return nullptr;
+        }
+        std::vector<uint8_t> sig(geo_max_signature_size());
+        size_t written = 0;
+        if (geo_sign_message(msg.data(), msg.size(), sk.data(), sk.size(), sig.data(), sig.size(), &written) != GEO_OK) {
+            return nullptr;
+        }
+        return vec_to_jbytearray(env, sig.data(), written);
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return nullptr;
+    }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_geocoin_libgeo_LibGeo_nativeVerifyMessage(JNIEnv* env, jclass, jbyteArray message, jbyteArray signature) {
+    try {
+        clear_jni_error();
+        if (env == nullptr || message == nullptr || signature == nullptr) {
+            set_jni_error("message/signature is null");
+            return JNI_FALSE;
+        }
+        std::vector<uint8_t> msg;
+        std::vector<uint8_t> sig;
+        if (!jbytearray_to_vec_bounded(env, message, 0, LIBGEO_MAX_SIGNED_MESSAGE_LEN, msg, "message")) {
+            return JNI_FALSE;
+        }
+        if (!jbytearray_to_vec_bounded(env, signature, 1, geo_max_signature_size(), sig, "signature")) {
+            return JNI_FALSE;
+        }
+        int valid = 0;
+        if (geo_verify_message(msg.data(), msg.size(), sig.data(), sig.size(), &valid) != GEO_OK) {
+            return JNI_FALSE;
+        }
+        return (valid != 0) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return JNI_FALSE;
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_geocoin_libgeo_LibGeo_nativeRecoverMessageSigner(JNIEnv* env, jclass, jbyteArray message, jbyteArray signature) {
+    try {
+        clear_jni_error();
+        if (env == nullptr || message == nullptr || signature == nullptr) {
+            set_jni_error("message/signature is null");
+            return nullptr;
+        }
+        std::vector<uint8_t> msg;
+        std::vector<uint8_t> sig;
+        if (!jbytearray_to_vec_bounded(env, message, 0, LIBGEO_MAX_SIGNED_MESSAGE_LEN, msg, "message")) {
+            return nullptr;
+        }
+        if (!jbytearray_to_vec_bounded(env, signature, 1, geo_max_signature_size(), sig, "signature")) {
+            return nullptr;
+        }
+        char out[LIBGEO_ADDRESS_MAX_LEN] = {0};
+        if (geo_recover_message_signer(msg.data(), msg.size(), sig.data(), sig.size(), out, sizeof(out)) != GEO_OK) {
+            return nullptr;
+        }
+        return new_string_or_null(env, out);
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return nullptr;
+    }
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_geocoin_libgeo_LibGeo_nativeSignNftPayload(JNIEnv* env, jclass, jbyteArray payload, jbyteArray private_key) {
+    try {
+        clear_jni_error();
+        if (env == nullptr || payload == nullptr || private_key == nullptr) {
+            set_jni_error("payload/private_key is null");
+            return nullptr;
+        }
+        std::vector<uint8_t> pay;
+        std::vector<uint8_t> sk;
+        ScopedBytesWiper wipe_sk{sk};
+        if (!jbytearray_to_vec_bounded(env, payload, 1, geo_max_raw_tx_size(), pay, "payload")) {
+            return nullptr;
+        }
+        if (!jbytearray_to_vec_bounded(env, private_key, kPrivateKeyLen, kPrivateKeyLen, sk, "private_key")) {
+            return nullptr;
+        }
+        std::vector<uint8_t> sig(geo_max_signature_size());
+        size_t written = 0;
+        if (geo_sign_nft_payload(pay.data(), pay.size(), sk.data(), sk.size(), sig.data(), sig.size(), &written) != GEO_OK) {
+            return nullptr;
+        }
+        return vec_to_jbytearray(env, sig.data(), written);
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return nullptr;
+    }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_geocoin_libgeo_LibGeo_nativeVerifyNftPayloadSignature(JNIEnv* env, jclass, jbyteArray payload, jbyteArray signature) {
+    try {
+        clear_jni_error();
+        if (env == nullptr || payload == nullptr || signature == nullptr) {
+            set_jni_error("payload/signature is null");
+            return JNI_FALSE;
+        }
+        std::vector<uint8_t> pay;
+        std::vector<uint8_t> sig;
+        if (!jbytearray_to_vec_bounded(env, payload, 1, geo_max_raw_tx_size(), pay, "payload")) {
+            return JNI_FALSE;
+        }
+        if (!jbytearray_to_vec_bounded(env, signature, 1, geo_max_signature_size(), sig, "signature")) {
+            return JNI_FALSE;
+        }
+        int valid = 0;
+        if (geo_verify_nft_payload_signature(pay.data(), pay.size(), sig.data(), sig.size(), &valid) != GEO_OK) {
+            return JNI_FALSE;
+        }
+        return (valid != 0) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return JNI_FALSE;
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_geocoin_libgeo_LibGeo_nativeRecoverNftPayloadSigner(JNIEnv* env, jclass, jbyteArray payload, jbyteArray signature) {
+    try {
+        clear_jni_error();
+        if (env == nullptr || payload == nullptr || signature == nullptr) {
+            set_jni_error("payload/signature is null");
+            return nullptr;
+        }
+        std::vector<uint8_t> pay;
+        std::vector<uint8_t> sig;
+        if (!jbytearray_to_vec_bounded(env, payload, 1, geo_max_raw_tx_size(), pay, "payload")) {
+            return nullptr;
+        }
+        if (!jbytearray_to_vec_bounded(env, signature, 1, geo_max_signature_size(), sig, "signature")) {
+            return nullptr;
+        }
+        char out[LIBGEO_ADDRESS_MAX_LEN] = {0};
+        if (geo_recover_nft_payload_signer(pay.data(), pay.size(), sig.data(), sig.size(), out, sizeof(out)) != GEO_OK) {
+            return nullptr;
+        }
+        return new_string_or_null(env, out);
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return nullptr;
+    }
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_com_geocoin_libgeo_LibGeo_nativeGeometryAnalyzeJson(JNIEnv* env, jclass, jstring geometry_json) {
+    try {
+        clear_jni_error();
+        if (env == nullptr || geometry_json == nullptr) {
+            set_jni_error("geometry_json is null");
+            return nullptr;
+        }
+        if (!check_jstring_utf_length(env, geometry_json, kMaxGeometryJsonLen)) {
+            return nullptr;
+        }
+        ScopedUtfChars json_utf(env, geometry_json);
+        if (!json_utf) {
+            set_jni_error("failed to read geometry_json");
+            return nullptr;
+        }
+        int is_valid = 0;
+        double area = 0.0;
+        double perim = 0.0;
+        char err[1024] = {0};
+        if (geo_geometry_analyze_json(json_utf.c_str(), &is_valid, &area, &perim, err, sizeof(err)) != GEO_OK) {
+            return nullptr;
+        }
+        jclass cls = env->FindClass("com/geocoin/libgeo/LibGeo$GeometryAnalysis");
+        if (cls == nullptr) {
+            set_jni_error("GeometryAnalysis class not found");
+            return nullptr;
+        }
+        ScopedLocalRef<jclass> cls_ref(env, cls);
+        jmethodID ctor = env->GetMethodID(cls, "<init>", "(ZDDLjava/lang/String;)V");
+        if (ctor == nullptr) {
+            set_jni_error("GeometryAnalysis ctor not found");
+            return nullptr;
+        }
+        ScopedLocalRef<jstring> err_str(env, new_string_or_null(env, err));
+        return env->NewObject(cls, ctor, (is_valid != 0) ? JNI_TRUE : JNI_FALSE, area, perim, err_str.get());
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return nullptr;
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_geocoin_libgeo_LibGeo_nativeGeometryConvertJson(JNIEnv* env, jclass, jstring input_json, jboolean to_geojson, jdouble tolerance_m) {
+    try {
+        clear_jni_error();
+        if (env == nullptr || input_json == nullptr) {
+            set_jni_error("input_json is null");
+            return nullptr;
+        }
+        if (!check_jstring_utf_length(env, input_json, kMaxGeometryJsonLen)) {
+            return nullptr;
+        }
+        ScopedUtfChars json_utf(env, input_json);
+        if (!json_utf) {
+            set_jni_error("failed to read input_json");
+            return nullptr;
+        }
+        size_t needed = 0;
+        const geo_status_t probe = geo_geometry_convert_json(
+            json_utf.c_str(), to_geojson == JNI_TRUE ? 1 : 0, tolerance_m, nullptr, 0, &needed
+        );
+        if (probe != GEO_ERR_BUFFER_TOO_SMALL || needed == 0) {
+            return nullptr;
+        }
+        std::vector<char> out(needed);
+        if (geo_geometry_convert_json(
+                json_utf.c_str(), to_geojson == JNI_TRUE ? 1 : 0, tolerance_m, out.data(), out.size(), &needed
+            ) != GEO_OK) {
+            return nullptr;
+        }
+        return new_string_or_null(env, out.data());
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return nullptr;
+    }
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_geocoin_libgeo_GeoTransaction_nativeNewNftTransfer(
+    JNIEnv* env, jclass, jbyteArray nft_id32, jstring from_addr, jstring to_addr, jlong fee_angles, jlong timestamp
+) {
+    try {
+        clear_jni_error();
+        if (env == nullptr || nft_id32 == nullptr || from_addr == nullptr || to_addr == nullptr) {
+            set_jni_error("null argument");
+            return 0;
+        }
+        std::vector<uint8_t> id;
+        if (!jbytearray_to_vec_bounded(env, nft_id32, kDigestLen, kDigestLen, id, "nft_id32")) {
+            return 0;
+        }
+        if (!check_jstring_utf_length(env, from_addr, LIBGEO_ADDRESS_MAX_LEN) ||
+            !check_jstring_utf_length(env, to_addr, LIBGEO_ADDRESS_MAX_LEN)) {
+            return 0;
+        }
+        ScopedUtfChars from_utf(env, from_addr);
+        ScopedUtfChars to_utf(env, to_addr);
+        if (!from_utf || !to_utf) {
+            set_jni_error("failed to read address string");
+            return 0;
+        }
+        geo_tx_t* tx = nullptr;
+        if (geo_nft_tx_new_transfer(id.data(), from_utf.c_str(), to_utf.c_str(), fee_angles, static_cast<uint64_t>(timestamp), &tx) != GEO_OK) {
+            return 0;
+        }
+        return from_tx(tx);
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return 0;
+    }
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_geocoin_libgeo_GeoTransaction_nativeNewNftBurn(
+    JNIEnv* env, jclass, jbyteArray nft_id32, jstring owner_addr, jlong fee_angles, jlong timestamp
+) {
+    try {
+        clear_jni_error();
+        if (env == nullptr || nft_id32 == nullptr || owner_addr == nullptr) {
+            set_jni_error("null argument");
+            return 0;
+        }
+        std::vector<uint8_t> id;
+        if (!jbytearray_to_vec_bounded(env, nft_id32, kDigestLen, kDigestLen, id, "nft_id32")) {
+            return 0;
+        }
+        if (!check_jstring_utf_length(env, owner_addr, LIBGEO_ADDRESS_MAX_LEN)) {
+            return 0;
+        }
+        ScopedUtfChars owner_utf(env, owner_addr);
+        if (!owner_utf) {
+            set_jni_error("failed to read owner string");
+            return 0;
+        }
+        geo_tx_t* tx = nullptr;
+        if (geo_nft_tx_new_burn(id.data(), owner_utf.c_str(), fee_angles, static_cast<uint64_t>(timestamp), &tx) != GEO_OK) {
+            return 0;
+        }
+        return from_tx(tx);
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return 0;
+    }
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_geocoin_libgeo_GeoTransaction_nativeGetNftPayloadToSign(JNIEnv* env, jclass, jlong handle) {
+    try {
+        clear_jni_error();
+        size_t needed = 0;
+        const geo_status_t probe = geo_nft_tx_get_payload_to_sign(to_tx(handle), nullptr, 0, &needed);
+        if (probe == GEO_OK && needed == 0) {
+            return env->NewByteArray(0);
+        }
+        if (probe != GEO_ERR_BUFFER_TOO_SMALL) {
+            return nullptr;
+        }
+        std::vector<uint8_t> buf(needed);
+        size_t written = 0;
+        if (geo_nft_tx_get_payload_to_sign(to_tx(handle), buf.data(), buf.size(), &written) != GEO_OK) {
+            return nullptr;
+        }
+        return vec_to_jbytearray(env, buf.data(), written);
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return nullptr;
+    }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_geocoin_libgeo_GeoTransaction_nativeSetNftSignature(JNIEnv* env, jclass, jlong handle, jbyteArray signature) {
+    try {
+        clear_jni_error();
+        if (env == nullptr || signature == nullptr) {
+            set_jni_error("signature is null");
+            return JNI_FALSE;
+        }
+        std::vector<uint8_t> sig;
+        if (!jbytearray_to_vec_bounded(env, signature, 10, geo_max_signature_size(), sig, "signature")) {
+            return JNI_FALSE;
+        }
+        return (geo_nft_tx_set_signature(to_tx(handle), sig.data(), sig.size()) == GEO_OK) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return JNI_FALSE;
+    }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_geocoin_libgeo_GeoTransaction_nativeSignNftInplace(JNIEnv* env, jclass, jlong handle, jbyteArray private_key) {
+    try {
+        clear_jni_error();
+        if (env == nullptr || private_key == nullptr) {
+            set_jni_error("private_key is null");
+            return JNI_FALSE;
+        }
+        std::vector<uint8_t> sk;
+        ScopedBytesWiper wipe_sk{sk};
+        if (!jbytearray_to_vec_bounded(env, private_key, kPrivateKeyLen, kPrivateKeyLen, sk, "private_key")) {
+            return JNI_FALSE;
+        }
+        return (geo_nft_tx_sign_inplace(to_tx(handle), sk.data(), sk.size()) == GEO_OK) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return JNI_FALSE;
+    }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_geocoin_libgeo_GeoTransaction_nativeVerifyNftSignature(JNIEnv*, jclass, jlong handle) {
+    try {
+        clear_jni_error();
+        int valid = 0;
+        const geo_status_t st = geo_nft_tx_verify_signature(to_tx(handle), &valid);
+        return (st == GEO_OK && valid != 0) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return JNI_FALSE;
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_geocoin_libgeo_GeoTransaction_nativeInspectNftJson(JNIEnv* env, jclass, jlong handle) {
+    try {
+        clear_jni_error();
+        size_t needed = 0;
+        const geo_status_t probe = geo_nft_tx_inspect_json(to_tx(handle), nullptr, 0, &needed);
+        if (probe != GEO_ERR_BUFFER_TOO_SMALL || needed == 0) {
+            return nullptr;
+        }
+        std::vector<char> out(needed);
+        if (geo_nft_tx_inspect_json(to_tx(handle), out.data(), out.size(), &needed) != GEO_OK) {
+            return nullptr;
+        }
+        return new_string_or_null(env, out.data());
+    } catch (...) {
+        set_jni_error("internal native exception");
+        return nullptr;
+    }
+}

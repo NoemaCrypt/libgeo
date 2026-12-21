@@ -8,14 +8,20 @@
 #include "geocoin/crypto/oqs_init.hpp"
 #include "geocoin/crypto/signatures.hpp"
 #include "geocoin/core/transaction.hpp"
+#include "geocoin/nft/geodesy.hpp"
+#include "geocoin/nft/geometry_codec.hpp"
+#include "geocoin/nft/nft_types.hpp"
 #include "geocoin/utils/secure_memory.hpp"
 #include "geocoin/utils/u64_math.hpp"
 #include "geocoin/wallet/multisig.hpp"
+#include "nlohmann_json.hpp"
 
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <openssl/rand.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -29,6 +35,19 @@
 
 struct geo_tx_t {
     geocoin::core::Transaction tx;
+};
+
+struct geo_sha256_ctx_t {
+    EVP_MD_CTX* md = nullptr;
+    geo_sha256_ctx_t() : md(EVP_MD_CTX_new()) {}
+    ~geo_sha256_ctx_t() noexcept {
+        if (md != nullptr) {
+            EVP_MD_CTX_free(md);
+            md = nullptr;
+        }
+    }
+    geo_sha256_ctx_t(const geo_sha256_ctx_t&) = delete;
+    geo_sha256_ctx_t& operator=(const geo_sha256_ctx_t&) = delete;
 };
 
 namespace {
@@ -51,7 +70,201 @@ static_assert(LIBGEO_MAX_SIGNATURE_SIZE == geocoin::consensus::params::MAX_SIGNA
 static_assert(LIBGEO_MAX_TX_SIZE == geocoin::consensus::params::MAX_TX_SIZE);
 static_assert(LIBGEO_COIN == geocoin::COIN);
 
-constexpr const char* kLibGeoVersionString = "0.2.0";
+constexpr const char* kLibGeoVersionString = "0.3.0";
+constexpr size_t kMaxGeometryJsonBytes = 256u * 1024u;
+
+geocoin::bytes build_prefixed_message_payload(const uint8_t* message, size_t message_len) {
+    static constexpr const char* kPrefix = "GeoCoin Signed Message:\n";
+    const size_t prefix_len = std::strlen(kPrefix);
+    geocoin::bytes payload;
+    payload.reserve(prefix_len + 4u + message_len);
+    payload.insert(payload.end(), kPrefix, kPrefix + prefix_len);
+    const uint32_t len_u32 = static_cast<uint32_t>(message_len);
+    payload.push_back(static_cast<geocoin::byte>(len_u32 & 0xFFu));
+    payload.push_back(static_cast<geocoin::byte>((len_u32 >> 8) & 0xFFu));
+    payload.push_back(static_cast<geocoin::byte>((len_u32 >> 16) & 0xFFu));
+    payload.push_back(static_cast<geocoin::byte>((len_u32 >> 24) & 0xFFu));
+    if (message_len > 0 && message != nullptr) {
+        payload.insert(payload.end(), message, message + message_len);
+    }
+    return payload;
+}
+
+std::string bytes_to_lower_hex(const uint8_t* data, size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.resize(len * 2u);
+    for (size_t i = 0; i < len; ++i) {
+        out[i * 2u] = kHex[(data[i] >> 4) & 0x0Fu];
+        out[i * 2u + 1u] = kHex[data[i] & 0x0Fu];
+    }
+    return out;
+}
+
+geo_status_t write_cstr_with_size(
+    const std::string& src,
+    char* dst,
+    size_t dst_len,
+    size_t* written_out,
+    const char* err_msg
+) {
+    const size_t needed = src.size() + 1u;
+    if (written_out != nullptr) {
+        *written_out = needed;
+    }
+    if (dst == nullptr || dst_len < needed) {
+        return set_error(GEO_ERR_BUFFER_TOO_SMALL, err_msg);
+    }
+    std::memcpy(dst, src.c_str(), needed);
+    return GEO_OK;
+}
+
+bool extract_nft_signing_payload(
+    const geocoin::core::Transaction& tx,
+    geocoin::bytes& payload_out,
+    geocoin::Address& expected_signer_out,
+    geocoin::Signature* sig_out = nullptr
+) {
+    if (tx.type == geocoin::core::TransactionType::NFT_CREATE && tx.nft_create.has_value()) {
+        payload_out = tx.nft_create->serialize_for_signing();
+        expected_signer_out = tx.nft_create->creator_address;
+        if (sig_out != nullptr) {
+            *sig_out = tx.nft_create->signature;
+        }
+        return true;
+    }
+    if (tx.type == geocoin::core::TransactionType::NFT_TRANSFER && tx.nft_transfer.has_value()) {
+        payload_out = tx.nft_transfer->serialize_for_signing();
+        expected_signer_out = tx.nft_transfer->from;
+        if (sig_out != nullptr) {
+            *sig_out = tx.nft_transfer->signature;
+        }
+        return true;
+    }
+    if (tx.type == geocoin::core::TransactionType::NFT_BURN && tx.nft_burn.has_value()) {
+        payload_out = tx.nft_burn->serialize_for_signing();
+        expected_signer_out = tx.nft_burn->owner;
+        if (sig_out != nullptr) {
+            *sig_out = tx.nft_burn->signature;
+        }
+        return true;
+    }
+    return false;
+}
+
+int64_t deg_to_ndeg_checked(double deg, double min_deg, double max_deg, const char* axis_name) {
+    if (!std::isfinite(deg) || deg < min_deg || deg > max_deg) {
+        throw std::invalid_argument(std::string(axis_name) + " out of WGS84 bounds");
+    }
+    return static_cast<int64_t>(std::llround(deg * 1e9));
+}
+
+geocoin::nft::coordinates::Ring geojson_ring_to_native(const nlohmann::json& ring_json) {
+    if (!ring_json.is_array() || ring_json.size() < 3u) {
+        throw std::invalid_argument("GeoJSON ring must be an array of coordinates");
+    }
+    geocoin::nft::coordinates::Ring ring;
+    ring.reserve(ring_json.size());
+    for (const auto& coord : ring_json) {
+        if (!coord.is_array() || coord.size() < 2u || !coord[0].is_number() || !coord[1].is_number()) {
+            throw std::invalid_argument("GeoJSON coordinate must be [lon, lat]");
+        }
+        const int64_t lon_ndeg = deg_to_ndeg_checked(coord[0].get<double>(), -180.0, 180.0, "longitude");
+        const int64_t lat_ndeg = deg_to_ndeg_checked(coord[1].get<double>(), -90.0, 90.0, "latitude");
+        ring.push_back(geocoin::nft::coordinates::Point{lat_ndeg, lon_ndeg});
+    }
+    if (ring.size() >= 2u && ring.front() == ring.back()) {
+        ring.pop_back();
+    }
+    if (ring.size() < geocoin::nft::coordinates::kMinRingVertices) {
+        throw std::invalid_argument("GeoJSON ring has fewer than 3 distinct vertices");
+    }
+    return ring;
+}
+
+geocoin::nft::coordinates::Polygon geojson_polygon_coords_to_native(const nlohmann::json& rings_json) {
+    if (!rings_json.is_array() || rings_json.empty()) {
+        throw std::invalid_argument("GeoJSON Polygon coordinates must be a non-empty array of rings");
+    }
+    geocoin::nft::coordinates::Polygon poly;
+    poly.exterior = geojson_ring_to_native(rings_json[0]);
+    for (size_t i = 1; i < rings_json.size(); ++i) {
+        poly.holes.push_back(geojson_ring_to_native(rings_json[i]));
+    }
+    return poly;
+}
+
+geocoin::nft::coordinates::Geometry geojson_to_native_simple(const nlohmann::json& j) {
+    const nlohmann::json* geom_obj = &j;
+    if (j.is_object() && j.value("type", std::string{}) == "Feature") {
+        if (!j.contains("geometry") || !j["geometry"].is_object()) {
+            throw std::invalid_argument("GeoJSON Feature missing geometry object");
+        }
+        geom_obj = &j["geometry"];
+    }
+    if (!geom_obj->is_object()) {
+        throw std::invalid_argument("GeoJSON geometry must be an object");
+    }
+    const std::string type = geom_obj->value("type", std::string{});
+    if (!geom_obj->contains("coordinates")) {
+        throw std::invalid_argument("GeoJSON geometry missing coordinates");
+    }
+    const auto& coords = (*geom_obj)["coordinates"];
+    geocoin::nft::coordinates::Geometry out;
+    out.polygons.clear();
+    if (type == "Polygon") {
+        out.polygons.push_back(geojson_polygon_coords_to_native(coords));
+    } else if (type == "MultiPolygon") {
+        if (!coords.is_array() || coords.empty()) {
+            throw std::invalid_argument("GeoJSON MultiPolygon coordinates must be non-empty");
+        }
+        for (const auto& poly_coords : coords) {
+            out.polygons.push_back(geojson_polygon_coords_to_native(poly_coords));
+        }
+    } else {
+        throw std::invalid_argument("GeoJSON type must be Polygon, MultiPolygon, or Feature");
+    }
+    return out;
+}
+
+nlohmann::json native_ring_to_geojson(const geocoin::nft::coordinates::Ring& ring) {
+    nlohmann::json out = nlohmann::json::array();
+    for (const auto& p : ring) {
+        out.push_back({static_cast<double>(p.lon_ndeg) / 1e9, static_cast<double>(p.lat_ndeg) / 1e9});
+    }
+    if (!ring.empty()) {
+        out.push_back({static_cast<double>(ring.front().lon_ndeg) / 1e9, static_cast<double>(ring.front().lat_ndeg) / 1e9});
+    }
+    return out;
+}
+
+nlohmann::json native_to_geojson_simple(const geocoin::nft::coordinates::Geometry& geom) {
+    if (geom.polygons.size() == 1u) {
+        nlohmann::json coords = nlohmann::json::array();
+        coords.push_back(native_ring_to_geojson(geom.polygons[0].exterior));
+        for (const auto& hole : geom.polygons[0].holes) {
+            coords.push_back(native_ring_to_geojson(hole));
+        }
+        return {{"type", "Polygon"}, {"coordinates", std::move(coords)}};
+    }
+    nlohmann::json multi = nlohmann::json::array();
+    for (const auto& poly : geom.polygons) {
+        nlohmann::json coords = nlohmann::json::array();
+        coords.push_back(native_ring_to_geojson(poly.exterior));
+        for (const auto& hole : poly.holes) {
+            coords.push_back(native_ring_to_geojson(hole));
+        }
+        multi.push_back(std::move(coords));
+    }
+    return {{"type", "MultiPolygon"}, {"coordinates", std::move(multi)}};
+}
+
+geocoin::nft::coordinates::Geometry parse_geometry_auto(const nlohmann::json& j, double /*tolerance_m*/) {
+    if (j.is_object() && j.contains("type")) {
+        return geojson_to_native_simple(j);
+    }
+    return geocoin::nft::coordinates::geometry_from_json(j);
+}
 
 bool pack_f512_for_output(
     const geocoin::bytes& public_key,
@@ -1413,6 +1626,733 @@ geo_status_t geo_tx_verify_input(
         return GEO_OK;
     } catch (const std::exception& e) {
         return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+/* === Streaming SHA-256 (LIBGEO_1.2) === */
+
+geo_status_t geo_sha256_new(geo_sha256_ctx_t** ctx_out) {
+    try {
+        clear_error();
+        if (ctx_out == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "ctx_out is null");
+        }
+        *ctx_out = nullptr;
+        auto ctx = std::make_unique<geo_sha256_ctx_t>();
+        if (ctx->md == nullptr || EVP_DigestInit_ex(ctx->md, EVP_sha256(), nullptr) != 1) {
+            return set_error(GEO_ERR_CRYPTO, "failed to initialize SHA-256 context");
+        }
+        *ctx_out = ctx.release();
+        return GEO_OK;
+    } catch (const std::bad_alloc&) {
+        return set_error(GEO_ERR_INTERNAL, "out of memory");
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_sha256_update(
+    geo_sha256_ctx_t* ctx,
+    const uint8_t* data,
+    size_t data_len
+) {
+    try {
+        clear_error();
+        if (ctx == nullptr || ctx->md == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "ctx is null");
+        }
+        if (data_len == 0) {
+            return GEO_OK;
+        }
+        if (data == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "data is null");
+        }
+        if (EVP_DigestUpdate(ctx->md, data, data_len) != 1) {
+            return set_error(GEO_ERR_CRYPTO, "SHA-256 update failed");
+        }
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_sha256_final(
+    geo_sha256_ctx_t* ctx,
+    uint8_t out_hash32[32]
+) {
+    try {
+        clear_error();
+        if (ctx == nullptr || ctx->md == nullptr || out_hash32 == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "ctx/out_hash32 is null");
+        }
+        unsigned int written = 0;
+        if (EVP_DigestFinal_ex(ctx->md, out_hash32, &written) != 1 || written != 32u) {
+            return set_error(GEO_ERR_CRYPTO, "SHA-256 finalize failed");
+        }
+        if (EVP_DigestInit_ex(ctx->md, EVP_sha256(), nullptr) != 1) {
+            return set_error(GEO_ERR_CRYPTO, "failed to reset SHA-256 context");
+        }
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+void geo_sha256_free(geo_sha256_ctx_t* ctx) {
+    delete ctx;
+}
+
+/* === Prefixed message signing (LIBGEO_1.2) === */
+
+geo_status_t geo_sign_message(
+    const uint8_t* message,
+    size_t message_len,
+    const uint8_t* private_key,
+    size_t private_key_len,
+    uint8_t* signature_out,
+    size_t signature_out_len,
+    size_t* signature_written
+) {
+    try {
+        clear_error();
+        if (signature_written == nullptr || private_key == nullptr ||
+            (message_len > 0 && message == nullptr)) {
+            return set_error(GEO_ERR_INVALID_ARG, "null pointer argument");
+        }
+        if (message_len > LIBGEO_MAX_SIGNED_MESSAGE_LEN) {
+            return set_error(GEO_ERR_INVALID_ARG, "message exceeds LIBGEO_MAX_SIGNED_MESSAGE_LEN");
+        }
+        if (private_key_len != 32u) {
+            return set_error(GEO_ERR_INVALID_ARG, "private_key_len must be 32");
+        }
+        geocoin::crypto::detail::ensure_oqs_runtime_initialized();
+        const geocoin::Hash256 digest =
+            geocoin::crypto::sha256(build_prefixed_message_payload(message, message_len));
+        geocoin::bytes sk(private_key, private_key + private_key_len);
+        geocoin::utils::ScopedContainerCleanser<geocoin::bytes> sk_wipe(sk);
+        const geocoin::Signature sig = geocoin::crypto::sign_recoverable_message(digest, sk);
+        if (sig.empty()) {
+            return set_error(GEO_ERR_CRYPTO, "failed to sign message");
+        }
+        return write_bytes(
+            sig.data(), sig.size(), signature_out, signature_out_len,
+            signature_written, "signature_out buffer too small"
+        );
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_verify_message(
+    const uint8_t* message,
+    size_t message_len,
+    const uint8_t* signature,
+    size_t signature_len,
+    int* is_valid
+) {
+    try {
+        clear_error();
+        if (is_valid == nullptr || signature == nullptr || signature_len == 0 ||
+            (message_len > 0 && message == nullptr)) {
+            return set_error(GEO_ERR_INVALID_ARG, "invalid argument");
+        }
+        if (message_len > LIBGEO_MAX_SIGNED_MESSAGE_LEN) {
+            return set_error(GEO_ERR_INVALID_ARG, "message exceeds LIBGEO_MAX_SIGNED_MESSAGE_LEN");
+        }
+        if (signature_len > geocoin::consensus::params::MAX_SIGNATURE_SIZE) {
+            *is_valid = 0;
+            return GEO_OK;
+        }
+        geocoin::crypto::detail::ensure_oqs_runtime_initialized();
+        const geocoin::Hash256 digest =
+            geocoin::crypto::sha256(build_prefixed_message_payload(message, message_len));
+        const geocoin::Signature sig(signature, signature + signature_len);
+        *is_valid = geocoin::crypto::verify_signed_message(digest, sig, /*require_canonical=*/true) ? 1 : 0;
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_recover_message_signer(
+    const uint8_t* message,
+    size_t message_len,
+    const uint8_t* signature,
+    size_t signature_len,
+    char* address_out,
+    size_t address_out_len
+) {
+    try {
+        clear_error();
+        if (signature == nullptr || signature_len == 0 || address_out == nullptr ||
+            address_out_len == 0 || (message_len > 0 && message == nullptr)) {
+            return set_error(GEO_ERR_INVALID_ARG, "invalid argument");
+        }
+        if (message_len > LIBGEO_MAX_SIGNED_MESSAGE_LEN) {
+            return set_error(GEO_ERR_INVALID_ARG, "message exceeds LIBGEO_MAX_SIGNED_MESSAGE_LEN");
+        }
+        if (signature_len > geocoin::consensus::params::MAX_SIGNATURE_SIZE) {
+            return set_error(GEO_ERR_CRYPTO, "signature exceeds maximum size");
+        }
+        geocoin::crypto::detail::ensure_oqs_runtime_initialized();
+        const geocoin::Hash256 digest =
+            geocoin::crypto::sha256(build_prefixed_message_payload(message, message_len));
+        const geocoin::Signature sig(signature, signature + signature_len);
+        geocoin::Address recovered;
+        if (!geocoin::crypto::recover_signer_address_from_signed_message(
+                digest, sig, recovered, /*require_canonical=*/true)) {
+            return set_error(GEO_ERR_CRYPTO, "failed to recover signer from message signature");
+        }
+        return write_address(recovered, address_out, address_out_len);
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+/* === Raw NFT payload signing (LIBGEO_1.2) === */
+
+geo_status_t geo_sign_nft_payload(
+    const uint8_t* payload,
+    size_t payload_len,
+    const uint8_t* private_key,
+    size_t private_key_len,
+    uint8_t* signature_out,
+    size_t signature_out_len,
+    size_t* signature_written
+) {
+    try {
+        clear_error();
+        if (signature_written == nullptr || private_key == nullptr ||
+            (payload_len > 0 && payload == nullptr)) {
+            return set_error(GEO_ERR_INVALID_ARG, "null pointer argument");
+        }
+        if (payload_len == 0) {
+            return set_error(GEO_ERR_INVALID_ARG, "payload must be non-empty");
+        }
+        if (payload_len > geocoin::consensus::params::MAX_TX_SIZE) {
+            return set_error(GEO_ERR_INVALID_ARG, "payload exceeds MAX_TX_SIZE");
+        }
+        if (private_key_len != 32u) {
+            return set_error(GEO_ERR_INVALID_ARG, "private_key_len must be 32");
+        }
+        geocoin::crypto::detail::ensure_oqs_runtime_initialized();
+        const geocoin::Hash256 digest =
+            geocoin::crypto::sha256(geocoin::bytes(payload, payload + payload_len));
+        geocoin::bytes sk(private_key, private_key + private_key_len);
+        geocoin::utils::ScopedContainerCleanser<geocoin::bytes> sk_wipe(sk);
+        const geocoin::Signature sig = geocoin::crypto::sign_recoverable_message(digest, sk);
+        if (sig.empty()) {
+            return set_error(GEO_ERR_CRYPTO, "failed to sign NFT payload");
+        }
+        return write_bytes(
+            sig.data(), sig.size(), signature_out, signature_out_len,
+            signature_written, "signature_out buffer too small"
+        );
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_verify_nft_payload_signature(
+    const uint8_t* payload,
+    size_t payload_len,
+    const uint8_t* signature,
+    size_t signature_len,
+    int* is_valid
+) {
+    try {
+        clear_error();
+        if (is_valid == nullptr || payload == nullptr || payload_len == 0 ||
+            signature == nullptr || signature_len == 0) {
+            return set_error(GEO_ERR_INVALID_ARG, "invalid argument");
+        }
+        if (payload_len > geocoin::consensus::params::MAX_TX_SIZE) {
+            return set_error(GEO_ERR_INVALID_ARG, "payload exceeds MAX_TX_SIZE");
+        }
+        if (signature_len > geocoin::consensus::params::MAX_SIGNATURE_SIZE) {
+            *is_valid = 0;
+            return GEO_OK;
+        }
+        geocoin::crypto::detail::ensure_oqs_runtime_initialized();
+        const geocoin::Hash256 digest =
+            geocoin::crypto::sha256(geocoin::bytes(payload, payload + payload_len));
+        const geocoin::Signature sig(signature, signature + signature_len);
+        *is_valid = geocoin::crypto::verify_signed_message(digest, sig, /*require_canonical=*/true) ? 1 : 0;
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_recover_nft_payload_signer(
+    const uint8_t* payload,
+    size_t payload_len,
+    const uint8_t* signature,
+    size_t signature_len,
+    char* address_out,
+    size_t address_out_len
+) {
+    try {
+        clear_error();
+        if (payload == nullptr || payload_len == 0 || signature == nullptr || signature_len == 0 ||
+            address_out == nullptr || address_out_len == 0) {
+            return set_error(GEO_ERR_INVALID_ARG, "invalid argument");
+        }
+        if (payload_len > geocoin::consensus::params::MAX_TX_SIZE) {
+            return set_error(GEO_ERR_INVALID_ARG, "payload exceeds MAX_TX_SIZE");
+        }
+        if (signature_len > geocoin::consensus::params::MAX_SIGNATURE_SIZE) {
+            return set_error(GEO_ERR_CRYPTO, "signature exceeds maximum size");
+        }
+        geocoin::crypto::detail::ensure_oqs_runtime_initialized();
+        const geocoin::Hash256 digest =
+            geocoin::crypto::sha256(geocoin::bytes(payload, payload + payload_len));
+        const geocoin::Signature sig(signature, signature + signature_len);
+        geocoin::Address recovered;
+        if (!geocoin::crypto::recover_signer_address_from_signed_message(
+                digest, sig, recovered, /*require_canonical=*/true)) {
+            return set_error(GEO_ERR_CRYPTO, "failed to recover signer from NFT payload signature");
+        }
+        return write_address(recovered, address_out, address_out_len);
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+/* === Non-custodial NFT transaction helpers (LIBGEO_1.2) === */
+
+geo_status_t geo_nft_tx_new_transfer(
+    const uint8_t nft_id32[32],
+    const char* from_address,
+    const char* to_address,
+    int64_t fee_angles,
+    uint64_t timestamp,
+    geo_tx_t** tx_out
+) {
+    try {
+        clear_error();
+        if (nft_id32 == nullptr || from_address == nullptr || to_address == nullptr || tx_out == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "null pointer argument");
+        }
+        *tx_out = nullptr;
+        if (fee_angles < 0) {
+            return set_error(GEO_ERR_INVALID_ARG, "fee_angles must be non-negative");
+        }
+        std::string from_str;
+        std::string to_str;
+        if (!bounded_cstr_copy(from_address, LIBGEO_ADDRESS_MAX_LEN, from_str) ||
+            !bounded_cstr_copy(to_address, LIBGEO_ADDRESS_MAX_LEN, to_str)) {
+            return set_error(GEO_ERR_INVALID_ADDRESS, "address exceeds maximum length");
+        }
+        if (!geocoin::crypto::verify_address(from_str) || !geocoin::crypto::verify_address(to_str)) {
+            return set_error(GEO_ERR_INVALID_ADDRESS, "from or to address is invalid");
+        }
+        if (from_str == to_str) {
+            return set_error(GEO_ERR_INVALID_ARG, "from and to addresses must differ");
+        }
+        auto obj = std::make_unique<geo_tx_t>();
+        obj->tx.version = 2;
+        obj->tx.type = geocoin::core::TransactionType::NFT_TRANSFER;
+        obj->tx.timestamp = timestamp;
+        geocoin::nft::NFTTransferTransaction transfer;
+        load_hash32(nft_id32, transfer.nft_id);
+        transfer.from = geocoin::Address(from_str);
+        transfer.to = geocoin::Address(to_str);
+        transfer.fee = static_cast<geocoin::Amount>(fee_angles);
+        obj->tx.nft_transfer = std::move(transfer);
+        *tx_out = obj.release();
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_nft_tx_new_burn(
+    const uint8_t nft_id32[32],
+    const char* owner_address,
+    int64_t fee_angles,
+    uint64_t timestamp,
+    geo_tx_t** tx_out
+) {
+    try {
+        clear_error();
+        if (nft_id32 == nullptr || owner_address == nullptr || tx_out == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "null pointer argument");
+        }
+        *tx_out = nullptr;
+        if (fee_angles < 0) {
+            return set_error(GEO_ERR_INVALID_ARG, "fee_angles must be non-negative");
+        }
+        std::string owner_str;
+        if (!bounded_cstr_copy(owner_address, LIBGEO_ADDRESS_MAX_LEN, owner_str)) {
+            return set_error(GEO_ERR_INVALID_ADDRESS, "address exceeds maximum length");
+        }
+        if (!geocoin::crypto::verify_address(owner_str)) {
+            return set_error(GEO_ERR_INVALID_ADDRESS, "owner address is invalid");
+        }
+        auto obj = std::make_unique<geo_tx_t>();
+        obj->tx.version = 2;
+        obj->tx.type = geocoin::core::TransactionType::NFT_BURN;
+        obj->tx.timestamp = timestamp;
+        geocoin::nft::NFTBurnTransaction burn;
+        load_hash32(nft_id32, burn.nft_id);
+        burn.owner = geocoin::Address(owner_str);
+        burn.fee = static_cast<geocoin::Amount>(fee_angles);
+        obj->tx.nft_burn = std::move(burn);
+        *tx_out = obj.release();
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_nft_tx_get_payload_to_sign(
+    const geo_tx_t* tx,
+    uint8_t* payload_out,
+    size_t payload_out_len,
+    size_t* payload_written
+) {
+    try {
+        clear_error();
+        if (tx == nullptr || payload_written == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx/payload_written is null");
+        }
+        geocoin::bytes payload;
+        geocoin::Address signer;
+        if (!extract_nft_signing_payload(tx->tx, payload, signer)) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx is not an NFT create/transfer/burn transaction");
+        }
+        return write_bytes(
+            payload.data(), payload.size(), payload_out, payload_out_len,
+            payload_written, "payload_out buffer too small"
+        );
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_nft_tx_set_signature(
+    geo_tx_t* tx,
+    const uint8_t* signature,
+    size_t signature_len
+) {
+    try {
+        clear_error();
+        if (tx == nullptr || signature == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx/signature is null");
+        }
+        if (signature_len < 10u || signature_len > geocoin::consensus::params::MAX_SIGNATURE_SIZE) {
+            return set_error(GEO_ERR_INVALID_ARG, "signature_len out of valid F512 bounds");
+        }
+        geocoin::Signature sig(signature, signature + signature_len);
+        geocoin::bytes pub;
+        geocoin::Signature raw_sig;
+        if (!geocoin::crypto::unpack_falcon_signature(sig, pub, raw_sig)) {
+            return set_error(GEO_ERR_INVALID_ARG, "malformed F512 signature payload");
+        }
+        if (tx->tx.type == geocoin::core::TransactionType::NFT_CREATE && tx->tx.nft_create.has_value()) {
+            tx->tx.nft_create->signature = std::move(sig);
+            return GEO_OK;
+        }
+        if (tx->tx.type == geocoin::core::TransactionType::NFT_TRANSFER && tx->tx.nft_transfer.has_value()) {
+            tx->tx.nft_transfer->signature = std::move(sig);
+            return GEO_OK;
+        }
+        if (tx->tx.type == geocoin::core::TransactionType::NFT_BURN && tx->tx.nft_burn.has_value()) {
+            tx->tx.nft_burn->signature = std::move(sig);
+            return GEO_OK;
+        }
+        return set_error(GEO_ERR_INVALID_ARG, "tx is not an NFT create/transfer/burn transaction");
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_nft_tx_sign_inplace(
+    geo_tx_t* tx,
+    const uint8_t* private_key,
+    size_t private_key_len
+) {
+    try {
+        clear_error();
+        if (tx == nullptr || private_key == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx/private_key is null");
+        }
+        if (private_key_len != 32u) {
+            return set_error(GEO_ERR_INVALID_ARG, "private_key_len must be 32");
+        }
+        geocoin::bytes payload;
+        geocoin::Address expected_signer;
+        if (!extract_nft_signing_payload(tx->tx, payload, expected_signer)) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx is not an NFT create/transfer/burn transaction");
+        }
+        geocoin::crypto::detail::ensure_oqs_runtime_initialized();
+        geocoin::bytes sk(private_key, private_key + private_key_len);
+        geocoin::utils::ScopedContainerCleanser<geocoin::bytes> sk_wipe(sk);
+
+        geocoin::Address derived;
+        if (!geocoin::crypto::compute_address_from_private_key(sk, derived)) {
+            return set_error(GEO_ERR_CRYPTO, "failed to derive address from private key");
+        }
+        if (derived.str() != expected_signer.str()) {
+            return set_error(GEO_ERR_INVALID_ARG, "private key address does not match NFT tx signer");
+        }
+
+        const geocoin::Hash256 digest = geocoin::crypto::sha256(payload);
+        geocoin::Signature sig = geocoin::crypto::sign_recoverable_message(digest, sk);
+        if (sig.empty()) {
+            return set_error(GEO_ERR_CRYPTO, "failed to sign NFT transaction payload");
+        }
+        if (tx->tx.type == geocoin::core::TransactionType::NFT_CREATE) {
+            tx->tx.nft_create->signature = std::move(sig);
+        } else if (tx->tx.type == geocoin::core::TransactionType::NFT_TRANSFER) {
+            tx->tx.nft_transfer->signature = std::move(sig);
+        } else {
+            tx->tx.nft_burn->signature = std::move(sig);
+        }
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_nft_tx_verify_signature(
+    const geo_tx_t* tx,
+    int* is_valid
+) {
+    try {
+        clear_error();
+        if (tx == nullptr || is_valid == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx/is_valid is null");
+        }
+        *is_valid = 0;
+        geocoin::bytes payload;
+        geocoin::Address expected_signer;
+        geocoin::Signature sig;
+        if (!extract_nft_signing_payload(tx->tx, payload, expected_signer, &sig)) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx is not an NFT create/transfer/burn transaction");
+        }
+        if (sig.empty() || expected_signer.str().empty()) {
+            return GEO_OK;
+        }
+        geocoin::crypto::detail::ensure_oqs_runtime_initialized();
+        const geocoin::Hash256 digest = geocoin::crypto::sha256(payload);
+        geocoin::Address recovered;
+        if (!geocoin::crypto::recover_signer_address_from_signed_message(
+                digest, sig, recovered, /*require_canonical=*/true)) {
+            return GEO_OK;
+        }
+        *is_valid = (recovered.str() == expected_signer.str()) ? 1 : 0;
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_nft_tx_inspect_json(
+    const geo_tx_t* tx,
+    char* json_out,
+    size_t json_out_len,
+    size_t* json_written
+) {
+    try {
+        clear_error();
+        if (tx == nullptr || json_written == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx/json_written is null");
+        }
+        nlohmann::json out;
+        out["version"] = tx->tx.version;
+        out["timestamp"] = tx->tx.timestamp;
+        if (tx->tx.type == geocoin::core::TransactionType::NFT_CREATE && tx->tx.nft_create.has_value()) {
+            const auto& c = *tx->tx.nft_create;
+            out["type"] = "nft_create";
+            out["nft_id"] = bytes_to_lower_hex(c.nft_id.data(), c.nft_id.size());
+            out["creator_address"] = c.creator_address.str();
+            out["royalty_percent"] = c.royalty_percent;
+            out["has_signature"] = !c.signature.empty();
+            out["has_pol_data"] = c.pol_data.has_value();
+            out["metadata"] = {
+                {"name", c.metadata.name},
+                {"description", c.metadata.description},
+                {"image_uri", c.metadata.image_uri},
+                {"content_hash", c.metadata.content_hash},
+                {"location_name", c.metadata.location_name},
+                {"created_at", c.metadata.created_at},
+                {"geometry", geocoin::nft::coordinates::geometry_to_json(c.metadata.geometry)}
+            };
+        } else if (tx->tx.type == geocoin::core::TransactionType::NFT_TRANSFER && tx->tx.nft_transfer.has_value()) {
+            const auto& tr = *tx->tx.nft_transfer;
+            out["type"] = "nft_transfer";
+            out["nft_id"] = bytes_to_lower_hex(tr.nft_id.data(), tr.nft_id.size());
+            out["from"] = tr.from.str();
+            out["to"] = tr.to.str();
+            out["fee"] = static_cast<int64_t>(tr.fee);
+            out["has_signature"] = !tr.signature.empty();
+        } else if (tx->tx.type == geocoin::core::TransactionType::NFT_BURN && tx->tx.nft_burn.has_value()) {
+            const auto& b = *tx->tx.nft_burn;
+            out["type"] = "nft_burn";
+            out["nft_id"] = bytes_to_lower_hex(b.nft_id.data(), b.nft_id.size());
+            out["owner"] = b.owner.str();
+            out["fee"] = static_cast<int64_t>(b.fee);
+            out["has_signature"] = !b.signature.empty();
+        } else {
+            return set_error(GEO_ERR_INVALID_ARG, "tx is not an NFT create/transfer/burn transaction");
+        }
+        return write_cstr_with_size(
+            out.dump(), json_out, json_out_len, json_written, "json_out buffer too small"
+        );
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+/* === Offline WGS84 geometry validation, measurement & conversion (LIBGEO_1.2) === */
+
+geo_status_t geo_geometry_analyze_json(
+    const char* geometry_json,
+    int* is_valid,
+    double* area_sqm_out,
+    double* perimeter_m_out,
+    char* error_json_out,
+    size_t error_json_out_len
+) {
+    try {
+        clear_error();
+        if (geometry_json == nullptr || is_valid == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "geometry_json/is_valid is null");
+        }
+        *is_valid = 0;
+        if (area_sqm_out != nullptr) *area_sqm_out = 0.0;
+        if (perimeter_m_out != nullptr) *perimeter_m_out = 0.0;
+        if (error_json_out != nullptr && error_json_out_len > 0) error_json_out[0] = '\0';
+
+        std::string raw;
+        if (!bounded_cstr_copy(geometry_json, kMaxGeometryJsonBytes, raw)) {
+            return set_error(GEO_ERR_INVALID_ARG, "geometry_json exceeds maximum length");
+        }
+
+        auto write_issue = [&](const nlohmann::json& issue_json) {
+            if (error_json_out != nullptr && error_json_out_len > 0) {
+                const std::string dumped = issue_json.dump();
+                const size_t n = std::min(dumped.size(), error_json_out_len - 1u);
+                std::memcpy(error_json_out, dumped.data(), n);
+                error_json_out[n] = '\0';
+            }
+        };
+
+        geocoin::nft::coordinates::Geometry geom;
+        try {
+            const nlohmann::json parsed = nlohmann::json::parse(raw);
+            geom = parse_geometry_auto(parsed, 1.0);
+        } catch (const geocoin::nft::coordinates::GeometryError& ge) {
+            write_issue(geocoin::nft::coordinates::geometry_issue_to_json(ge.issue));
+            return GEO_OK;
+        } catch (const std::exception& pe) {
+            write_issue({{"code", "invalid_json"}, {"message", pe.what()}});
+            return GEO_OK;
+        }
+
+        const auto validation = geocoin::nft::coordinates::validate_geometry(geom);
+        if (!validation) {
+            write_issue(geocoin::nft::coordinates::geometry_issue_to_json(*validation.issue));
+            return GEO_OK;
+        }
+
+        const auto metrics = geocoin::nft::coordinates::measure_geometry(geom);
+        if (!metrics) {
+            write_issue({{"code", "measure_failed"}, {"message", "failed to compute geodesic metrics"}});
+            return GEO_OK;
+        }
+
+        *is_valid = 1;
+        if (area_sqm_out != nullptr) *area_sqm_out = metrics->area_sqm();
+        if (perimeter_m_out != nullptr) *perimeter_m_out = metrics->perimeter_m;
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_geometry_convert_json(
+    const char* input_json,
+    int to_geojson,
+    double tolerance_m,
+    char* json_out,
+    size_t json_out_len,
+    size_t* json_written
+) {
+    try {
+        clear_error();
+        if (input_json == nullptr || json_written == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "input_json/json_written is null");
+        }
+        if (!std::isfinite(tolerance_m) || tolerance_m <= 0.0) {
+            tolerance_m = 1.0;
+        }
+        std::string raw;
+        if (!bounded_cstr_copy(input_json, kMaxGeometryJsonBytes, raw)) {
+            return set_error(GEO_ERR_INVALID_ARG, "input_json exceeds maximum length");
+        }
+        const nlohmann::json parsed = nlohmann::json::parse(raw);
+        nlohmann::json converted;
+        if (to_geojson != 0) {
+            const auto geom = parse_geometry_auto(parsed, tolerance_m);
+            const auto validation = geocoin::nft::coordinates::validate_geometry(geom);
+            if (!validation) {
+                return set_error(GEO_ERR_INVALID_ARG, validation.issue->message.c_str());
+            }
+            converted = native_to_geojson_simple(geom);
+        } else {
+            const auto geom = geojson_to_native_simple(parsed);
+            const auto validation = geocoin::nft::coordinates::validate_geometry(geom);
+            if (!validation) {
+                return set_error(GEO_ERR_INVALID_ARG, validation.issue->message.c_str());
+            }
+            converted = geocoin::nft::coordinates::geometry_to_json(geom);
+        }
+        return write_cstr_with_size(
+            converted.dump(), json_out, json_out_len, json_written, "json_out buffer too small"
+        );
+    } catch (const geocoin::nft::coordinates::GeometryError& ge) {
+        return set_error(GEO_ERR_INVALID_ARG, ge.what());
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INVALID_ARG, e.what());
     } catch (...) {
         return set_error(GEO_ERR_INTERNAL, "unknown error");
     }

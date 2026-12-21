@@ -57,3 +57,26 @@ LIBGEO_1.1 {
         geo_tx_output_count;
         geo_tx_get_output;
 } LIBGEO_1.0;
+
+LIBGEO_1.2 {
+    global:
+        geo_sha256_new;
+        geo_sha256_update;
+        geo_sha256_final;
+        geo_sha256_free;
+        geo_sign_message;
+        geo_verify_message;
+        geo_recover_message_signer;
+        geo_sign_nft_payload;
+        geo_verify_nft_payload_signature;
+        geo_recover_nft_payload_signer;
+        geo_nft_tx_new_transfer;
+        geo_nft_tx_new_burn;
+        geo_nft_tx_get_payload_to_sign;
+        geo_nft_tx_set_signature;
+        geo_nft_tx_sign_inplace;
+        geo_nft_tx_verify_signature;
+        geo_nft_tx_inspect_json;
+        geo_geometry_analyze_json;
+        geo_geometry_convert_json;
+} LIBGEO_1.1;

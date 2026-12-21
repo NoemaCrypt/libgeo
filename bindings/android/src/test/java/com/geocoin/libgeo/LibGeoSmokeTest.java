@@ -35,7 +35,7 @@ public final class LibGeoSmokeTest {
         // 1. Metadata, init, limits, clearLastError
         check(LibGeo.apiVersion() == 1, "apiVersion == 1");
         String ver = LibGeo.versionString();
-        check(ver != null && ver.equals("0.2.0"), "versionString == 0.2.0, got " + ver);
+        check(ver != null && ver.equals("0.3.0"), "versionString == 0.3.0, got " + ver);
         check(LibGeo.init(), "init() succeeded");
         check(LibGeo.maxSignatureSize() > 100 && LibGeo.maxSignatureSize() <= 4096, "maxSignatureSize bounds");
         check(LibGeo.maxRawTxSize() == 100000, "maxRawTxSize == 100000");
@@ -190,6 +190,56 @@ public final class LibGeoSmokeTest {
         t.join();
         check(!workerErr.get().isEmpty(), "worker thread saw its own error");
         check(LibGeo.lastError().isEmpty(), "main thread error stayed isolated");
+
+        // 11. LIBGEO_1.2: streaming SHA-256
+        try (LibGeo.Sha256 sha = new LibGeo.Sha256()) {
+            sha.update("ab".getBytes(StandardCharsets.UTF_8));
+            sha.update("c".getBytes(StandardCharsets.UTF_8));
+            byte[] streamDigest = sha.digest();
+            check(Arrays.equals(streamDigest, abcHash), "streaming Sha256 matches one-shot");
+        }
+
+        // 12. LIBGEO_1.2: prefixed message signing vs raw NFT payload signing
+        byte[] authMsg = "WORLD IN YOUR HAND\nSign in".getBytes(StandardCharsets.UTF_8);
+        byte[] authSig = LibGeo.signMessage(authMsg, sk0);
+        check(authSig != null && LibGeo.verifyMessage(authMsg, authSig), "signMessage / verifyMessage");
+        check(addr0.equals(LibGeo.recoverMessageSigner(authMsg, authSig)), "recoverMessageSigner");
+
+        byte[] rawPayload = authMsg;
+        byte[] nftPaySig = LibGeo.signNftPayload(rawPayload, sk0);
+        check(nftPaySig != null && LibGeo.verifyNftPayloadSignature(rawPayload, nftPaySig), "verifyNftPayloadSignature");
+        check(!LibGeo.verifyMessage(rawPayload, nftPaySig), "NFT payload sig rejected by prefixed verifyMessage");
+        check(addr0.equals(LibGeo.recoverNftPayloadSigner(rawPayload, nftPaySig)), "recoverNftPayloadSigner");
+
+        // 13. LIBGEO_1.2: offline NFT transfer/burn inspect + sign + verify
+        byte[] nftId = seed(99);
+        try (GeoTransaction tr = GeoTransaction.createNftTransfer(nftId, addr0, addr1, 5000L, 1700001234L)) {
+            String intent = tr.inspectNftJson();
+            check(intent.contains("\"nft_transfer\"") && intent.contains(addr1), "inspectNftJson");
+            byte[] pay = tr.getNftPayloadToSign();
+            check(pay.length > 32, "getNftPayloadToSign");
+            tr.setNftSignature(LibGeo.signNftPayload(pay, sk0));
+            check(tr.verifyNftSignature(), "verifyNftSignature");
+        }
+        try (GeoTransaction burn = GeoTransaction.createNftBurn(nftId, addr0, 1000L, 1700001235L)) {
+            burn.signNftInplace(sk0);
+            check(burn.verifyNftSignature(), "burn signNftInplace/verifyNftSignature");
+        }
+
+        // 14. LIBGEO_1.2: offline WGS84 geometry analyze + convert
+        String nativeGeom =
+            "{\"parts\":[{\"exterior\":[" +
+            "{\"lat_ndeg\":55755000000,\"lon_ndeg\":37617000000}," +
+            "{\"lat_ndeg\":55755000000,\"lon_ndeg\":37618600000}," +
+            "{\"lat_ndeg\":55755900000,\"lon_ndeg\":37618600000}," +
+            "{\"lat_ndeg\":55755900000,\"lon_ndeg\":37617000000}" +
+            "],\"holes\":[]}]}";
+        LibGeo.GeometryAnalysis ga = LibGeo.geometryAnalyzeJson(nativeGeom);
+        check(ga != null && ga.valid && ga.areaSqM > 9000.0 && ga.perimeterM > 380.0, "geometryAnalyzeJson valid");
+        String geoJson = LibGeo.geometryConvertJson(nativeGeom, true, 1.0);
+        check(geoJson != null && geoJson.contains("\"Polygon\""), "geometryConvertJson -> GeoJSON");
+        LibGeo.GeometryAnalysis ga2 = LibGeo.geometryAnalyzeJson(geoJson);
+        check(ga2 != null && ga2.valid && ga2.areaSqM > 9000.0, "geometryAnalyzeJson GeoJSON roundtrip");
 
         System.out.println("LibGeoSmokeTest: all JNI tests passed!");
     }
