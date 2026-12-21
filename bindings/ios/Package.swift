@@ -13,12 +13,18 @@ let package = Package(
     targets: [
         .systemLibrary(
             name: "CLibGeo",
-            path: "Sources/CLibGeo"
+            path: "Sources/CLibGeo",
+            pkgConfig: "libgeo"
         ),
         .target(
             name: "LibGeoSwift",
             dependencies: ["CLibGeo"],
             path: "Sources/LibGeoSwift"
+        ),
+        .testTarget(
+            name: "LibGeoSwiftTests",
+            dependencies: ["LibGeoSwift"],
+            path: "Tests/LibGeoSwiftTests"
         )
     ]
 )

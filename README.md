@@ -44,8 +44,13 @@ Header: `include/libgeo/libgeo.h` (`LIBGEO_API_VERSION = 1`, version `0.2.0`, `S
 
 ## Bindings
 
-- Android JNI: `bindings/android/`
-- iOS / macOS Swift: `bindings/ios/`
+- Android JNI (`LibGeo`, `GeoTransaction` `AutoCloseable`, AAR config): `bindings/android/`
+  - Cross-build `.so` for `arm64-v8a`, `armeabi-v7a`, `x86_64`:
+    `ANDROID_NDK_HOME=/path/to/ndk ./scripts/build_android.sh`
+  - JVM smoke test: `bindings/android/src/test/java/com/geocoin/libgeo/LibGeoSmokeTest.java`
+- iOS / macOS Swift (`LibGeo`, `GeoTransaction`, SwiftPM + XCTest): `bindings/ios/`
+  - Sync vendored C header: `./scripts/sync_ios_header.sh`
+  - Build `LibGeo.xcframework` (on macOS with Xcode): `./scripts/build_xcframework.sh`
 
 ## License
 
