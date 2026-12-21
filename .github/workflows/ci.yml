@@ -1,0 +1,172 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libssl-dev pkg-config
+
+      - name: Configure & build (shared + static + tests)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DLIBGEO_BUILD_SHARED=ON -DLIBGEO_BUILD_STATIC=ON -DLIBGEO_BUILD_TESTS=ON
+          cmake --build build -j
+
+      - name: Run CTest (unit + golden vectors)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Verify exported symbol surface
+        run: |
+          count=$(nm -D --defined-only build/libgeo.so | grep -c ' T geo_')
+          echo "Exported geo_* symbols: $count"
+          test "$count" -eq 69
+          nm -D --defined-only build/libgeo.so | grep -q 'LIBGEO_1.0'
+          nm -D --defined-only build/libgeo.so | grep -q 'LIBGEO_1.1'
+          nm -D --defined-only build/libgeo.so | grep -q 'LIBGEO_1.2'
+
+      - name: Install & test CMake/pkg-config consumers + examples
+        run: |
+          cmake --install build --prefix "$PWD/dist"
+          cmake -S examples -B build-examples -G Ninja -DCMAKE_PREFIX_PATH="$PWD/dist"
+          cmake --build build-examples -j
+          LD_LIBRARY_PATH="$PWD/dist/lib:$PWD/dist/lib/x86_64-linux-gnu" ./build-examples/quickstart_wallet
+          LD_LIBRARY_PATH="$PWD/dist/lib:$PWD/dist/lib/x86_64-linux-gnu" ./build-examples/nft_and_geometry
+          PKG_CONFIG_PATH="$PWD/dist/lib/pkgconfig:$PWD/dist/lib/x86_64-linux-gnu/pkgconfig" \
+            cc examples/quickstart_wallet.c $(PKG_CONFIG_PATH="$PWD/dist/lib/pkgconfig:$PWD/dist/lib/x86_64-linux-gnu/pkgconfig" pkg-config --cflags --libs libgeo) -o build-examples/pkg_check
+
+  linux-sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libssl-dev
+
+      - name: ASan + UBSan
+        run: |
+          cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DLIBGEO_BUILD_TESTS=ON -DLIBGEO_HARDEN_BUILD=OFF \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan -j
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir build-asan --output-on-failure
+
+      - name: TSan
+        run: |
+          cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DLIBGEO_BUILD_TESTS=ON -DLIBGEO_HARDEN_BUILD=OFF \
+            -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=thread"
+          cmake --build build-tsan -j
+          setarch x86_64 -R ctest --test-dir build-tsan --output-on-failure
+
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install clang & OpenSSL
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang libssl-dev
+
+      - name: Build & smoke-fuzz libFuzzer targets
+        run: |
+          cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer" \
+            -DLIBGEO_BUILD_TESTS=OFF -DLIBGEO_BUILD_FUZZERS=ON -DLIBGEO_HARDEN_BUILD=OFF
+          cmake --build build-fuzz -j
+          ./build-fuzz/fuzz_tx_deserialize -max_total_time=10 -runs=5000
+          ./build-fuzz/fuzz_address_and_sig -max_total_time=10 -runs=5000
+          ./build-fuzz/fuzz_geometry_json -max_total_time=10 -runs=5000
+
+  android-jvm:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libssl-dev
+
+      - name: Build JNI & run LibGeoSmokeTest
+        run: |
+          cmake -S bindings/android -B build-jni -G Ninja -DCMAKE_BUILD_TYPE=Release -DJAVA_HOME="$JAVA_HOME"
+          cmake --build build-jni -j
+          mkdir -p jni-classes jni-libs
+          cp -P build-jni/libgeo_jni.so* build-jni/libgeo/libgeo.so* jni-libs/
+          javac -d jni-classes \
+            bindings/android/src/main/java/com/geocoin/libgeo/LibGeo.java \
+            bindings/android/src/main/java/com/geocoin/libgeo/GeoTransaction.java \
+            bindings/android/src/test/java/com/geocoin/libgeo/LibGeoSmokeTest.java
+          java -cp jni-classes -Djava.library.path=jni-libs com.geocoin.libgeo.LibGeoSmokeTest
+
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install OpenSSL via vcpkg
+        run: vcpkg install openssl:x64-windows
+
+      - name: Configure, build & test (MSVC)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DLIBGEO_BUILD_SHARED=ON -DLIBGEO_BUILD_STATIC=ON -DLIBGEO_BUILD_TESTS=ON
+          cmake --build build --config Release --parallel
+          ctest --test-dir build -C Release --output-on-failure
+
+  macos-swift:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: brew install cmake ninja openssl@3 pkg-config
+
+      - name: Build, test & verify header sync
+        run: |
+          diff -u include/libgeo/libgeo.h bindings/ios/Sources/CLibGeo/libgeo.h
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+            -DLIBGEO_BUILD_SHARED=ON -DLIBGEO_BUILD_STATIC=ON -DLIBGEO_BUILD_TESTS=ON
+          cmake --build build -j
+          ctest --test-dir build --output-on-failure
+          cmake --install build --prefix "$PWD/dist"
+
+      - name: Run SwiftPM tests
+        run: |
+          PKG_CONFIG_PATH="$PWD/dist/lib/pkgconfig" \
+          DYLD_LIBRARY_PATH="$PWD/dist/lib" \
+            swift test --package-path bindings/ios

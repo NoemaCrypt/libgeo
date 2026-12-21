@@ -56,6 +56,20 @@ Header: `include/libgeo/libgeo.h` (`LIBGEO_API_VERSION = 1`, version `0.3.0`, `S
   - Sync vendored C header: `./scripts/sync_ios_header.sh`
   - Build `LibGeo.xcframework` (on macOS with Xcode): `./scripts/build_xcframework.sh`
 
+## Examples, Golden Vectors & Fuzzing
+
+- **C11 examples** (`examples/`): `quickstart_wallet.c`, `nft_and_geometry.c` (consumed via `find_package(libgeo 0.3.0 REQUIRED)`).
+- **Golden JSON vectors**: `tests/vectors/libgeo_vectors.json`, verified automatically by `test_vectors` in `ctest`.
+- **libFuzzer targets** (requires Clang):
+  ```bash
+  cmake -S . -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+    -DCMAKE_C_FLAGS="-fsanitize=fuzzer-no-link,address,undefined" \
+    -DCMAKE_CXX_FLAGS="-fsanitize=fuzzer-no-link,address,undefined" \
+    -DLIBGEO_BUILD_FUZZERS=ON -DLIBGEO_HARDEN_BUILD=OFF
+  cmake --build build-fuzz -j
+  ```
+- **CI matrix**: `.github/workflows/ci.yml` (Linux Release/ASan/TSan, Clang libFuzzer smoke, Android/JVM JNI, Windows MSVC, macOS SwiftPM).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
