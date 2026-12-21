@@ -1,0 +1,6 @@
+LIBGEO_1.0 {
+    global:
+        geo_*;
+    local:
+        *;
+};

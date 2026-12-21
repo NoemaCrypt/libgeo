@@ -1,0 +1,10 @@
+prefix=${pcfiledir}/@LIBGEO_PC_PREFIX_REL@
+exec_prefix=${prefix}
+libdir=@LIBGEO_PC_LIBDIR@
+includedir=@LIBGEO_PC_INCLUDEDIR@
+
+Name: libgeo
+Description: GeoCoin cross-platform C SDK (addresses, Falcon-512 signatures, multisig, transactions)
+Version: @PROJECT_VERSION@
+Cflags: -I${includedir}
+Libs: -L${libdir} -lgeo

@@ -1,0 +1,15 @@
+# Build directories
+/build/
+/out/
+/cmake-build-*/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Swift / Android build outputs
+bindings/ios/.build/
+bindings/android/.gradle/
+bindings/android/build/
