@@ -1,6 +1,59 @@
 LIBGEO_1.0 {
     global:
-        geo_*;
+        geo_api_version;
+        geo_last_error;
+        geo_verify_address;
+        geo_derive_address_from_private_key;
+        geo_sign_digest32_recoverable;
+        geo_verify_signed_message;
+        geo_recover_signer_address;
+        geo_multisig_create;
+        geo_multisig_verify;
+        geo_tx_hash_from_raw;
+        geo_tx_signing_hash_from_raw;
+        geo_tx_sign_input;
+        geo_tx_verify_input_signature;
+        geo_tx_recover_input_signer_address;
+        geo_tx_new;
+        geo_tx_free;
+        geo_tx_deserialize;
+        geo_tx_serialize;
+        geo_tx_set_header;
+        geo_tx_add_input;
+        geo_tx_add_output;
+        geo_tx_set_input_signature;
+        geo_tx_sign_input_inplace;
+        geo_tx_hash;
+        geo_tx_signing_hash;
+        geo_tx_verify;
+        geo_tx_verify_input;
     local:
         *;
 };
+
+LIBGEO_1.1 {
+    global:
+        geo_version_string;
+        geo_init;
+        geo_strerror;
+        geo_clear_last_error;
+        geo_max_signature_size;
+        geo_max_raw_tx_size;
+        geo_public_key_size;
+        geo_secure_zero;
+        geo_sha256;
+        geo_generate_private_key;
+        geo_derive_public_key_from_private_key;
+        geo_address_from_public_key;
+        geo_estimate_min_fee_for_size;
+        geo_tx_estimate_min_fee;
+        geo_tx_serialized_size;
+        geo_tx_get_header;
+        geo_tx_input_count;
+        geo_tx_get_input;
+        geo_tx_get_input_signature;
+        geo_tx_get_input_pubkey;
+        geo_tx_get_input_signature_hash;
+        geo_tx_output_count;
+        geo_tx_get_output;
+} LIBGEO_1.0;

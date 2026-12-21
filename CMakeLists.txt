@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(libgeo VERSION 0.1.4 LANGUAGES C CXX)
+project(libgeo VERSION 0.2.0 LANGUAGES C CXX)
 
 set(LIBGEO_SOVERSION 1)
 
@@ -279,6 +279,7 @@ if(LIBGEO_BUILD_SHARED)
             $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
         PRIVATE
             ${GEOCOIN_VENDOR_DIR}/include
+            ${GEOCOIN_VENDOR_DIR}/src
     )
     target_link_libraries(geo PRIVATE geocoin_core geocoin_crypto geocoin_multisig OpenSSL::Crypto)
     set_target_properties(geo PROPERTIES
@@ -321,6 +322,7 @@ if(LIBGEO_BUILD_STATIC)
             $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
         PRIVATE
             ${GEOCOIN_VENDOR_DIR}/include
+            ${GEOCOIN_VENDOR_DIR}/src
     )
     target_link_libraries(geo_static PRIVATE geocoin_core geocoin_crypto geocoin_multisig OpenSSL::Crypto)
     set_target_properties(geo_static PROPERTIES

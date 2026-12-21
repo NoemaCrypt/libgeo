@@ -22,7 +22,7 @@ cmake --install out/build/linux-release --prefix /usr/local
 
 ### CMake (`find_package`)
 ```cmake
-find_package(libgeo 0.1.4 REQUIRED)
+find_package(libgeo 0.2.0 REQUIRED)
 target_link_libraries(my_app PRIVATE libgeo::geo)
 ```
 
@@ -33,14 +33,14 @@ cc main.c $(pkg-config --cflags --libs libgeo)
 
 ## Public C API
 
-Header: `include/libgeo/libgeo.h` (`LIBGEO_API_VERSION = 1`, `SONAME = libgeo.so.1`, version script `LIBGEO_1.0`).
+Header: `include/libgeo/libgeo.h` (`LIBGEO_API_VERSION = 1`, version `0.2.0`, `SONAME = libgeo.so.1`, symbol versions `LIBGEO_1.0` + `LIBGEO_1.1`).
 
-- `geo_api_version`, `geo_last_error`
-- `geo_verify_address`, `geo_derive_address_from_private_key`
-- `geo_sign_digest32_recoverable`, `geo_verify_signed_message`, `geo_recover_signer_address`
-- `geo_multisig_create`, `geo_multisig_verify`
-- `geo_tx_hash_from_raw`, `geo_tx_signing_hash_from_raw`, `geo_tx_sign_input`, `geo_tx_verify_input_signature`, `geo_tx_recover_input_signer_address`
-- `geo_tx_new`, `geo_tx_free`, `geo_tx_deserialize`, `geo_tx_serialize`, `geo_tx_set_header`, `geo_tx_add_input`, `geo_tx_add_output`, `geo_tx_set_input_signature`, `geo_tx_sign_input_inplace`, `geo_tx_hash`, `geo_tx_signing_hash`, `geo_tx_verify`, `geo_tx_verify_input`
+- Metadata, lifecycle & utils: `geo_api_version`, `geo_version_string`, `geo_init`, `geo_strerror`, `geo_last_error`, `geo_clear_last_error`, `geo_max_signature_size`, `geo_max_raw_tx_size`, `geo_public_key_size`, `geo_secure_zero`
+- Hashing, keys & addresses: `geo_sha256`, `geo_generate_private_key`, `geo_derive_public_key_from_private_key`, `geo_address_from_public_key`, `geo_verify_address`, `geo_derive_address_from_private_key`
+- Signatures & multisig: `geo_sign_digest32_recoverable`, `geo_verify_signed_message`, `geo_recover_signer_address`, `geo_multisig_create`, `geo_multisig_verify`
+- Fee estimation: `geo_estimate_min_fee_for_size`, `geo_tx_estimate_min_fee`
+- Transaction crypto: `geo_tx_hash_from_raw`, `geo_tx_signing_hash_from_raw`, `geo_tx_sign_input`, `geo_tx_verify_input_signature`, `geo_tx_recover_input_signer_address`
+- Transaction object: `geo_tx_new`, `geo_tx_free`, `geo_tx_deserialize`, `geo_tx_serialize`, `geo_tx_serialized_size`, `geo_tx_set_header`, `geo_tx_get_header`, `geo_tx_add_input`, `geo_tx_input_count`, `geo_tx_get_input`, `geo_tx_get_input_signature`, `geo_tx_get_input_pubkey`, `geo_tx_get_input_signature_hash`, `geo_tx_add_output`, `geo_tx_output_count`, `geo_tx_get_output`, `geo_tx_set_input_signature`, `geo_tx_sign_input_inplace`, `geo_tx_hash`, `geo_tx_signing_hash`, `geo_tx_verify`, `geo_tx_verify_input`
 
 ## Bindings
 

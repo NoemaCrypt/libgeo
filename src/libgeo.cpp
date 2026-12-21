@@ -3,12 +3,19 @@
 
 #include "geocoin/consensus/consensus.hpp"
 #include "geocoin/crypto/addresses.hpp"
+#include "geocoin/crypto/falcon512.hpp"
 #include "geocoin/crypto/geo_area.hpp"
+#include "geocoin/crypto/oqs_init.hpp"
 #include "geocoin/crypto/signatures.hpp"
 #include "geocoin/core/transaction.hpp"
 #include "geocoin/utils/secure_memory.hpp"
+#include "geocoin/utils/u64_math.hpp"
 #include "geocoin/wallet/multisig.hpp"
 
+#include <openssl/crypto.h>
+#include <openssl/rand.h>
+
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -38,6 +45,82 @@ geo_status_t set_error(geo_status_t code, const char* msg) noexcept {
 static_assert(sizeof(g_last_error) == 512);
 static_assert(noexcept(clear_error()));
 static_assert(noexcept(set_error(GEO_ERR_INTERNAL, "")));
+static_assert(LIBGEO_ADDRESS_MAX_LEN == geocoin::consensus::params::MAX_ADDRESS_SIZE);
+static_assert(LIBGEO_PUBLIC_KEY_LEN == geocoin::consensus::params::WITNESS_PUBKEY_SIZE);
+static_assert(LIBGEO_MAX_SIGNATURE_SIZE == geocoin::consensus::params::MAX_SIGNATURE_SIZE);
+static_assert(LIBGEO_MAX_TX_SIZE == geocoin::consensus::params::MAX_TX_SIZE);
+static_assert(LIBGEO_COIN == geocoin::COIN);
+
+constexpr const char* kLibGeoVersionString = "0.2.0";
+
+bool pack_f512_for_output(
+    const geocoin::bytes& public_key,
+    const geocoin::Signature& raw_sig,
+    geocoin::bytes& out
+) {
+    if (public_key.empty() || raw_sig.empty() ||
+        public_key.size() > 0xFFFFu || raw_sig.size() > 0xFFFFu) {
+        return false;
+    }
+    const size_t total = 8u + public_key.size() + raw_sig.size();
+    if (total > geocoin::consensus::params::MAX_SIGNATURE_SIZE) {
+        return false;
+    }
+    out.resize(total);
+    out[0] = 'F';
+    out[1] = '5';
+    out[2] = '1';
+    out[3] = '2';
+    out[4] = static_cast<uint8_t>((public_key.size() >> 8) & 0xFFu);
+    out[5] = static_cast<uint8_t>(public_key.size() & 0xFFu);
+    out[6] = static_cast<uint8_t>((raw_sig.size() >> 8) & 0xFFu);
+    out[7] = static_cast<uint8_t>(raw_sig.size() & 0xFFu);
+    std::memcpy(out.data() + 8u, public_key.data(), public_key.size());
+    std::memcpy(out.data() + 8u + public_key.size(), raw_sig.data(), raw_sig.size());
+    return true;
+}
+
+geo_status_t write_bytes(
+    const uint8_t* src,
+    size_t src_len,
+    uint8_t* dst,
+    size_t dst_len,
+    size_t* written_out,
+    const char* err_msg
+) {
+    *written_out = src_len;
+    if (src_len == 0) {
+        return GEO_OK;
+    }
+    if (dst == nullptr || dst_len < src_len) {
+        return set_error(GEO_ERR_BUFFER_TOO_SMALL, err_msg);
+    }
+    std::memcpy(dst, src, src_len);
+    return GEO_OK;
+}
+
+uint64_t required_fee_for_size_u64(size_t serialized_size) noexcept {
+    const uint64_t min_fee = static_cast<uint64_t>(geocoin::consensus::params::MIN_TX_FEE);
+    const uint64_t rate_per_kb = static_cast<uint64_t>(geocoin::consensus::params::FEE_RATE_PER_KB);
+    const geocoin::utils::U128Parts product = geocoin::utils::mul_u64_wide(
+        static_cast<uint64_t>(serialized_size),
+        rate_per_kb
+    );
+    uint64_t size_fee = (std::numeric_limits<uint64_t>::max)();
+    if (product.hi < 1000u) {
+        uint64_t remainder = 0;
+        size_fee = geocoin::utils::div_u128_by_u64_fast(
+            product.hi,
+            product.lo,
+            1000u,
+            &remainder
+        );
+        if (remainder != 0 && size_fee != (std::numeric_limits<uint64_t>::max)()) {
+            ++size_fee;
+        }
+    }
+    return std::max(min_fee, size_fee);
+}
 
 bool bounded_cstr_copy(const char* s, size_t max_len, std::string& out) {
     if (s == nullptr) {
@@ -89,8 +172,176 @@ uint32_t geo_api_version(void) {
     return LIBGEO_API_VERSION;
 }
 
+const char* geo_version_string(void) {
+    return kLibGeoVersionString;
+}
+
+geo_status_t geo_init(void) {
+    try {
+        clear_error();
+        geocoin::crypto::detail::ensure_oqs_runtime_initialized();
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+const char* geo_strerror(geo_status_t status) {
+    switch (status) {
+        case GEO_OK:
+            return "ok";
+        case GEO_ERR_INVALID_ARG:
+            return "invalid argument";
+        case GEO_ERR_BUFFER_TOO_SMALL:
+            return "buffer too small";
+        case GEO_ERR_CRYPTO:
+            return "cryptographic error";
+        case GEO_ERR_INVALID_ADDRESS:
+            return "invalid address";
+        case GEO_ERR_INTERNAL:
+            return "internal error";
+        default:
+            return "unknown status";
+    }
+}
+
 const char* geo_last_error(void) {
     return g_last_error;
+}
+
+void geo_clear_last_error(void) {
+    clear_error();
+}
+
+size_t geo_max_signature_size(void) {
+    return geocoin::consensus::params::MAX_SIGNATURE_SIZE;
+}
+
+size_t geo_max_raw_tx_size(void) {
+    return geocoin::consensus::params::MAX_TX_SIZE;
+}
+
+size_t geo_public_key_size(void) {
+    return geocoin::consensus::params::WITNESS_PUBKEY_SIZE;
+}
+
+void geo_secure_zero(void* ptr, size_t len) {
+    if (ptr != nullptr && len > 0) {
+        OPENSSL_cleanse(ptr, len);
+    }
+}
+
+geo_status_t geo_sha256(
+    const uint8_t* data,
+    size_t data_len,
+    uint8_t out_hash32[32]
+) {
+    try {
+        clear_error();
+        if (out_hash32 == nullptr || (data_len > 0 && data == nullptr)) {
+            return set_error(GEO_ERR_INVALID_ARG, "data/out_hash32 is null");
+        }
+        const geocoin::Hash256 h = (data_len == 0)
+            ? geocoin::crypto::sha256(geocoin::bytes{})
+            : geocoin::crypto::sha256(geocoin::bytes(data, data + data_len));
+        std::memcpy(out_hash32, h.data(), h.size());
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_generate_private_key(
+    uint8_t private_key_out[32]
+) {
+    try {
+        clear_error();
+        if (private_key_out == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "private_key_out is null");
+        }
+        if (RAND_priv_bytes(private_key_out, LIBGEO_PRIVATE_KEY_LEN) != 1) {
+            OPENSSL_cleanse(private_key_out, LIBGEO_PRIVATE_KEY_LEN);
+            return set_error(GEO_ERR_CRYPTO, "RAND_priv_bytes failed");
+        }
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_derive_public_key_from_private_key(
+    const uint8_t* private_key,
+    size_t private_key_len,
+    uint8_t* public_key_out,
+    size_t public_key_out_len,
+    size_t* public_key_written
+) {
+    try {
+        clear_error();
+        if (private_key == nullptr || public_key_written == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "null input/output pointer");
+        }
+        if (private_key_len != LIBGEO_PRIVATE_KEY_LEN) {
+            return set_error(GEO_ERR_INVALID_ARG, "private_key must be 32 bytes");
+        }
+        *public_key_written = LIBGEO_PUBLIC_KEY_LEN;
+        if (public_key_out == nullptr || public_key_out_len < LIBGEO_PUBLIC_KEY_LEN) {
+            return set_error(GEO_ERR_BUFFER_TOO_SMALL, "public_key_out buffer too small");
+        }
+
+        geocoin::bytes sk(private_key, private_key + private_key_len);
+        geocoin::utils::ScopedContainerCleanser<geocoin::bytes> sk_cleanser(sk);
+        geocoin::bytes pub;
+        if (!geocoin::crypto::falcon512::public_key_from_seed32(sk, pub) || pub.empty()) {
+            return set_error(GEO_ERR_CRYPTO, "public_key_from_seed32 failed");
+        }
+        return write_bytes(
+            pub.data(),
+            pub.size(),
+            public_key_out,
+            public_key_out_len,
+            public_key_written,
+            "public_key_out buffer too small"
+        );
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_address_from_public_key(
+    const uint8_t* public_key,
+    size_t public_key_len,
+    char* address_out,
+    size_t address_out_len
+) {
+    try {
+        clear_error();
+        if (public_key == nullptr || address_out == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "public_key/address_out is null");
+        }
+        if (public_key_len != LIBGEO_PUBLIC_KEY_LEN) {
+            return set_error(GEO_ERR_INVALID_ARG, "public_key must be 897 bytes");
+        }
+
+        geocoin::bytes pub(public_key, public_key + public_key_len);
+        geocoin::Address address;
+        if (!geocoin::crypto::address_from_public_key(pub, address)) {
+            return set_error(GEO_ERR_CRYPTO, "address_from_public_key failed");
+        }
+        return write_address(address, address_out, address_out_len);
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
 }
 
 geo_status_t geo_verify_address(const char* address, int* is_valid) {
@@ -504,6 +755,65 @@ geo_status_t geo_tx_recover_input_signer_address(
     }
 }
 
+geo_status_t geo_estimate_min_fee_for_size(
+    size_t serialized_size,
+    int64_t* fee_out
+) {
+    try {
+        clear_error();
+        if (fee_out == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "fee_out is null");
+        }
+        const uint64_t fee = required_fee_for_size_u64(serialized_size);
+        if (fee > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) {
+            return set_error(GEO_ERR_INVALID_ARG, "estimated fee overflows int64_t");
+        }
+        *fee_out = static_cast<int64_t>(fee);
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_tx_estimate_min_fee(
+    const geo_tx_t* tx,
+    int64_t* fee_out
+) {
+    try {
+        clear_error();
+        if (tx == nullptr || fee_out == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx/fee_out is null");
+        }
+        size_t estimated_size = tx->tx.serialize().size();
+        if (geocoin::core::transaction_requires_input_witness(tx->tx.type)) {
+            for (size_t i = 0; i < tx->tx.inputs.size(); ++i) {
+                const bool has_witness = i < tx->tx.witnesses.size() &&
+                    !tx->tx.witnesses[i].public_key.empty() &&
+                    !tx->tx.witnesses[i].signature.empty();
+                if (!has_witness) {
+                    if (estimated_size > (std::numeric_limits<size_t>::max)() -
+                        geocoin::consensus::params::TX_INPUT_SIZE) {
+                        return set_error(GEO_ERR_INVALID_ARG, "estimated transaction size overflow");
+                    }
+                    estimated_size += geocoin::consensus::params::TX_INPUT_SIZE;
+                }
+            }
+        }
+        const uint64_t fee = required_fee_for_size_u64(estimated_size);
+        if (fee > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) {
+            return set_error(GEO_ERR_INVALID_ARG, "estimated fee overflows int64_t");
+        }
+        *fee_out = static_cast<int64_t>(fee);
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
 geo_status_t geo_tx_new(geo_tx_t** tx_out) {
     try {
         clear_error();
@@ -580,6 +890,24 @@ geo_status_t geo_tx_serialize(
     }
 }
 
+geo_status_t geo_tx_serialized_size(
+    const geo_tx_t* tx,
+    size_t* size_out
+) {
+    try {
+        clear_error();
+        if (tx == nullptr || size_out == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx/size_out is null");
+        }
+        *size_out = tx->tx.serialize().size();
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
 geo_status_t geo_tx_set_header(
     geo_tx_t* tx,
     uint32_t version,
@@ -600,6 +928,30 @@ geo_status_t geo_tx_set_header(
         tx->tx.type = tx_type;
         tx->tx.timestamp = timestamp;
         tx->tx.lock_time = lock_time;
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_tx_get_header(
+    const geo_tx_t* tx,
+    uint32_t* version_out,
+    uint8_t* type_out,
+    uint64_t* timestamp_out,
+    uint32_t* lock_time_out
+) {
+    try {
+        clear_error();
+        if (tx == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx is null");
+        }
+        if (version_out != nullptr) *version_out = tx->tx.version;
+        if (type_out != nullptr) *type_out = static_cast<uint8_t>(tx->tx.type);
+        if (timestamp_out != nullptr) *timestamp_out = tx->tx.timestamp;
+        if (lock_time_out != nullptr) *lock_time_out = tx->tx.lock_time;
         return GEO_OK;
     } catch (const std::exception& e) {
         return set_error(GEO_ERR_INTERNAL, e.what());
@@ -663,6 +1015,211 @@ geo_status_t geo_tx_add_output(
         out.value = static_cast<geocoin::Amount>(value);
         out.address = out_addr;
         tx->tx.outputs.push_back(std::move(out));
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_tx_input_count(
+    const geo_tx_t* tx,
+    size_t* count_out
+) {
+    try {
+        clear_error();
+        if (tx == nullptr || count_out == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx/count_out is null");
+        }
+        *count_out = tx->tx.inputs.size();
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_tx_get_input(
+    const geo_tx_t* tx,
+    size_t input_index,
+    uint8_t prev_tx_hash32_out[32],
+    uint32_t* vout_out,
+    uint32_t* sequence_out
+) {
+    try {
+        clear_error();
+        if (tx == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx is null");
+        }
+        if (input_index >= tx->tx.inputs.size()) {
+            return set_error(GEO_ERR_INVALID_ARG, "input_index out of range");
+        }
+        const auto& in = tx->tx.inputs[input_index];
+        if (prev_tx_hash32_out != nullptr) {
+            std::memcpy(prev_tx_hash32_out, in.prev_tx_hash.data(), in.prev_tx_hash.size());
+        }
+        if (vout_out != nullptr) *vout_out = in.vout;
+        if (sequence_out != nullptr) *sequence_out = in.sequence;
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_tx_get_input_signature(
+    const geo_tx_t* tx,
+    size_t input_index,
+    uint8_t* signature_out,
+    size_t signature_out_len,
+    size_t* signature_written
+) {
+    try {
+        clear_error();
+        if (tx == nullptr || signature_written == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx/signature_written is null");
+        }
+        if (input_index >= tx->tx.inputs.size()) {
+            return set_error(GEO_ERR_INVALID_ARG, "input_index out of range");
+        }
+        if (tx->tx.type == geocoin::core::TransactionType::ANGLE_COMMITMENT) {
+            const auto& sig = tx->tx.inputs[input_index].signature;
+            return write_bytes(
+                sig.data(),
+                sig.size(),
+                signature_out,
+                signature_out_len,
+                signature_written,
+                "signature_out buffer too small"
+            );
+        }
+        if (input_index >= tx->tx.witnesses.size() ||
+            tx->tx.witnesses[input_index].public_key.empty() ||
+            tx->tx.witnesses[input_index].signature.empty()) {
+            *signature_written = 0;
+            return GEO_OK;
+        }
+        geocoin::bytes packed;
+        if (!pack_f512_for_output(
+                tx->tx.witnesses[input_index].public_key,
+                tx->tx.witnesses[input_index].signature,
+                packed)) {
+            return set_error(GEO_ERR_CRYPTO, "failed to pack F512 witness signature");
+        }
+        return write_bytes(
+            packed.data(),
+            packed.size(),
+            signature_out,
+            signature_out_len,
+            signature_written,
+            "signature_out buffer too small"
+        );
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_tx_get_input_pubkey(
+    const geo_tx_t* tx,
+    size_t input_index,
+    uint8_t* public_key_out,
+    size_t public_key_out_len,
+    size_t* public_key_written
+) {
+    try {
+        clear_error();
+        if (tx == nullptr || public_key_written == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx/public_key_written is null");
+        }
+        if (input_index >= tx->tx.inputs.size()) {
+            return set_error(GEO_ERR_INVALID_ARG, "input_index out of range");
+        }
+        if (input_index >= tx->tx.witnesses.size()) {
+            *public_key_written = 0;
+            return GEO_OK;
+        }
+        const auto& pub = tx->tx.witnesses[input_index].public_key;
+        return write_bytes(
+            pub.data(),
+            pub.size(),
+            public_key_out,
+            public_key_out_len,
+            public_key_written,
+            "public_key_out buffer too small"
+        );
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_tx_get_input_signature_hash(
+    const geo_tx_t* tx,
+    size_t input_index,
+    uint8_t out_hash32[32]
+) {
+    try {
+        clear_error();
+        if (tx == nullptr || out_hash32 == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx/out_hash32 is null");
+        }
+        if (input_index >= tx->tx.inputs.size()) {
+            return set_error(GEO_ERR_INVALID_ARG, "input_index out of range");
+        }
+        const auto& h = tx->tx.inputs[input_index].signature_hash;
+        std::memcpy(out_hash32, h.data(), h.size());
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_tx_output_count(
+    const geo_tx_t* tx,
+    size_t* count_out
+) {
+    try {
+        clear_error();
+        if (tx == nullptr || count_out == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx/count_out is null");
+        }
+        *count_out = tx->tx.outputs.size();
+        return GEO_OK;
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
+}
+
+geo_status_t geo_tx_get_output(
+    const geo_tx_t* tx,
+    size_t output_index,
+    int64_t* value_out,
+    char* address_out,
+    size_t address_out_len
+) {
+    try {
+        clear_error();
+        if (tx == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx is null");
+        }
+        if (output_index >= tx->tx.outputs.size()) {
+            return set_error(GEO_ERR_INVALID_ARG, "output_index out of range");
+        }
+        const auto& out = tx->tx.outputs[output_index];
+        if (value_out != nullptr) *value_out = static_cast<int64_t>(out.value);
+        if (address_out != nullptr) {
+            return write_address(out.address, address_out, address_out_len);
+        }
         return GEO_OK;
     } catch (const std::exception& e) {
         return set_error(GEO_ERR_INTERNAL, e.what());

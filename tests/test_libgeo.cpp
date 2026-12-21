@@ -2,6 +2,7 @@
 #include "libgeo_error.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -510,6 +511,281 @@ void test_api_version_and_recover() {
     EXPECT_TRUE(expected_addr == recovered);
 }
 
+// Stage 2: metadata, lifecycle, limits, strerror, sha256, secure_zero
+void test_stage2_metadata_and_utils() {
+    EXPECT_EQ(geo_init(), GEO_OK);
+    EXPECT_EQ(geo_api_version(), static_cast<uint32_t>(LIBGEO_API_VERSION));
+    EXPECT_TRUE(std::strcmp(geo_version_string(), "0.2.0") == 0);
+    EXPECT_EQ(geo_max_signature_size(), static_cast<size_t>(LIBGEO_MAX_SIGNATURE_SIZE));
+    EXPECT_EQ(geo_max_raw_tx_size(), static_cast<size_t>(LIBGEO_MAX_TX_SIZE));
+    EXPECT_EQ(geo_public_key_size(), static_cast<size_t>(LIBGEO_PUBLIC_KEY_LEN));
+
+    EXPECT_TRUE(std::strlen(geo_strerror(GEO_OK)) > 0);
+    EXPECT_TRUE(std::strlen(geo_strerror(GEO_ERR_INVALID_ARG)) > 0);
+    EXPECT_TRUE(std::strlen(geo_strerror(GEO_ERR_BUFFER_TOO_SMALL)) > 0);
+    EXPECT_TRUE(std::strlen(geo_strerror(GEO_ERR_CRYPTO)) > 0);
+    EXPECT_TRUE(std::strlen(geo_strerror(GEO_ERR_INVALID_ADDRESS)) > 0);
+    EXPECT_TRUE(std::strlen(geo_strerror(GEO_ERR_INTERNAL)) > 0);
+    EXPECT_TRUE(std::strstr(geo_strerror(static_cast<geo_status_t>(99)), "unknown") != nullptr);
+
+    EXPECT_EQ(geo_tx_new(nullptr), GEO_ERR_INVALID_ARG);
+    EXPECT_TRUE(std::strlen(geo_last_error()) > 0);
+    geo_clear_last_error();
+    EXPECT_EQ(geo_last_error()[0], '\0');
+
+    // geo_secure_zero wipes buffer and handles NULL/0 safely
+    geo_secure_zero(nullptr, 16);
+    uint8_t secret[32];
+    std::memset(secret, 0xA5, sizeof(secret));
+    geo_secure_zero(secret, sizeof(secret));
+    for (uint8_t b : secret) {
+        EXPECT_EQ(b, static_cast<uint8_t>(0));
+    }
+
+    // Known SHA-256("abc") vector: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+    const uint8_t abc[3] = {'a', 'b', 'c'};
+    const uint8_t expected_abc[32] = {
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+        0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+        0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+    };
+    uint8_t digest[32] = {0};
+    EXPECT_EQ(geo_sha256(abc, sizeof(abc), digest), GEO_OK);
+    EXPECT_TRUE(std::memcmp(digest, expected_abc, 32) == 0);
+
+    // Known SHA-256("") vector: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    const uint8_t expected_empty[32] = {
+        0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14,
+        0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+        0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c,
+        0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55
+    };
+    EXPECT_EQ(geo_sha256(nullptr, 0, digest), GEO_OK);
+    EXPECT_TRUE(std::memcmp(digest, expected_empty, 32) == 0);
+    EXPECT_EQ(geo_sha256(nullptr, 1, digest), GEO_ERR_INVALID_ARG);
+}
+
+// Stage 2: CSPRNG key generation, public key derivation, and address consistency
+void test_stage2_keys_and_pubkey_derivation() {
+    uint8_t sk1[LIBGEO_PRIVATE_KEY_LEN] = {0};
+    uint8_t sk2[LIBGEO_PRIVATE_KEY_LEN] = {0};
+    EXPECT_EQ(geo_generate_private_key(nullptr), GEO_ERR_INVALID_ARG);
+    EXPECT_EQ(geo_generate_private_key(sk1), GEO_OK);
+    EXPECT_EQ(geo_generate_private_key(sk2), GEO_OK);
+    EXPECT_TRUE(std::memcmp(sk1, sk2, sizeof(sk1)) != 0);
+
+    size_t pub_needed = 0;
+    EXPECT_EQ(
+        geo_derive_public_key_from_private_key(sk1, sizeof(sk1), nullptr, 0, &pub_needed),
+        GEO_ERR_BUFFER_TOO_SMALL
+    );
+    EXPECT_EQ(pub_needed, static_cast<size_t>(LIBGEO_PUBLIC_KEY_LEN));
+
+    std::vector<uint8_t> pub(pub_needed);
+    size_t pub_written = 0;
+    EXPECT_EQ(
+        geo_derive_public_key_from_private_key(sk1, sizeof(sk1), pub.data(), pub.size(), &pub_written),
+        GEO_OK
+    );
+    EXPECT_EQ(pub_written, static_cast<size_t>(LIBGEO_PUBLIC_KEY_LEN));
+
+    char addr_from_sk[LIBGEO_ADDRESS_MAX_LEN] = {0};
+    char addr_from_pk[LIBGEO_ADDRESS_MAX_LEN] = {0};
+    EXPECT_EQ(geo_derive_address_from_private_key(sk1, sizeof(sk1), addr_from_sk, sizeof(addr_from_sk)), GEO_OK);
+    EXPECT_EQ(geo_address_from_public_key(pub.data(), pub.size(), addr_from_pk, sizeof(addr_from_pk)), GEO_OK);
+    EXPECT_TRUE(std::strcmp(addr_from_sk, addr_from_pk) == 0);
+    EXPECT_EQ(geo_address_from_public_key(pub.data(), pub.size() - 1, addr_from_pk, sizeof(addr_from_pk)), GEO_ERR_INVALID_ARG);
+
+    geo_secure_zero(sk1, sizeof(sk1));
+    geo_secure_zero(sk2, sizeof(sk2));
+}
+
+// Stage 2: Transaction getters, serialized size, and fee estimation
+void test_stage2_tx_getters_and_fees() {
+    int64_t fee = 0;
+    EXPECT_EQ(geo_estimate_min_fee_for_size(0, &fee), GEO_OK);
+    EXPECT_EQ(fee, 500LL);
+    EXPECT_EQ(geo_estimate_min_fee_for_size(100, &fee), GEO_OK);
+    EXPECT_EQ(fee, 500LL);
+    EXPECT_EQ(geo_estimate_min_fee_for_size(1000, &fee), GEO_OK);
+    EXPECT_EQ(fee, 2000LL);
+    EXPECT_EQ(geo_estimate_min_fee_for_size(1001, &fee), GEO_OK);
+    EXPECT_EQ(fee, 2002LL);
+    EXPECT_EQ(geo_estimate_min_fee_for_size(100, nullptr), GEO_ERR_INVALID_ARG);
+
+    const auto sk = make_seed(55);
+    const std::string recipient = derive_addr(make_seed(56));
+    EXPECT_TRUE(!recipient.empty());
+    const auto prev = make_seed(57);
+
+    TxGuard tx;
+    EXPECT_EQ(geo_tx_new(&tx.tx), GEO_OK);
+    EXPECT_EQ(geo_tx_set_header(tx.tx, 2, 0 /* STANDARD */, 1700001234ULL, 42u), GEO_OK);
+    EXPECT_EQ(geo_tx_add_input(tx.tx, prev.data(), 3u, 0xFFFFFFFEu), GEO_OK);
+    EXPECT_EQ(geo_tx_add_output(tx.tx, 123456789LL, recipient.c_str()), GEO_OK);
+
+    int64_t unsigned_fee = 0;
+    EXPECT_EQ(geo_tx_estimate_min_fee(tx.tx, &unsigned_fee), GEO_OK);
+    EXPECT_TRUE(unsigned_fee >= 3600LL);
+
+    size_t unsig_sig_len = 99;
+    EXPECT_EQ(geo_tx_get_input_signature(tx.tx, 0, nullptr, 0, &unsig_sig_len), GEO_OK);
+    EXPECT_EQ(unsig_sig_len, static_cast<size_t>(0));
+    size_t unsig_pub_len = 99;
+    EXPECT_EQ(geo_tx_get_input_pubkey(tx.tx, 0, nullptr, 0, &unsig_pub_len), GEO_OK);
+    EXPECT_EQ(unsig_pub_len, static_cast<size_t>(0));
+
+    EXPECT_EQ(geo_tx_sign_input_inplace(tx.tx, 0, sk.data(), sk.size()), GEO_OK);
+
+    int64_t signed_fee = 0;
+    EXPECT_EQ(geo_tx_estimate_min_fee(tx.tx, &signed_fee), GEO_OK);
+    size_t ser_size = 0;
+    EXPECT_EQ(geo_tx_serialized_size(tx.tx, &ser_size), GEO_OK);
+    int64_t exact_fee = 0;
+    EXPECT_EQ(geo_estimate_min_fee_for_size(ser_size, &exact_fee), GEO_OK);
+    EXPECT_EQ(signed_fee, exact_fee);
+
+    const std::vector<uint8_t> raw = serialize_tx(tx.tx);
+    EXPECT_EQ(raw.size(), ser_size);
+
+    // Deserialize and inspect every field via getters
+    TxGuard rt;
+    EXPECT_EQ(geo_tx_deserialize(raw.data(), raw.size(), &rt.tx), GEO_OK);
+
+    uint32_t ver = 0, lock_time = 0;
+    uint8_t type = 255;
+    uint64_t ts = 0;
+    EXPECT_EQ(geo_tx_get_header(rt.tx, &ver, &type, &ts, &lock_time), GEO_OK);
+    EXPECT_EQ(ver, 2u);
+    EXPECT_EQ(type, 0u);
+    EXPECT_EQ(ts, 1700001234ULL);
+    EXPECT_EQ(lock_time, 42u);
+
+    size_t in_count = 0, out_count = 0;
+    EXPECT_EQ(geo_tx_input_count(rt.tx, &in_count), GEO_OK);
+    EXPECT_EQ(geo_tx_output_count(rt.tx, &out_count), GEO_OK);
+    EXPECT_EQ(in_count, static_cast<size_t>(1));
+    EXPECT_EQ(out_count, static_cast<size_t>(1));
+
+    uint8_t prev_out[32] = {0};
+    uint32_t vout = 0, seq = 0;
+    EXPECT_EQ(geo_tx_get_input(rt.tx, 0, prev_out, &vout, &seq), GEO_OK);
+    EXPECT_TRUE(std::memcmp(prev_out, prev.data(), 32) == 0);
+    EXPECT_EQ(vout, 3u);
+    EXPECT_EQ(seq, 0xFFFFFFFEu);
+    EXPECT_EQ(geo_tx_get_input(rt.tx, 1, prev_out, &vout, &seq), GEO_ERR_INVALID_ARG);
+
+    int64_t val = 0;
+    char addr_out[LIBGEO_ADDRESS_MAX_LEN] = {0};
+    EXPECT_EQ(geo_tx_get_output(rt.tx, 0, &val, addr_out, sizeof(addr_out)), GEO_OK);
+    EXPECT_EQ(val, 123456789LL);
+    EXPECT_TRUE(recipient == addr_out);
+    EXPECT_EQ(geo_tx_get_output(rt.tx, 1, &val, addr_out, sizeof(addr_out)), GEO_ERR_INVALID_ARG);
+
+    // Witness pubkey & packed F512 signature retrieval
+    std::vector<uint8_t> pub_expected(LIBGEO_PUBLIC_KEY_LEN);
+    size_t pub_expected_len = 0;
+    EXPECT_EQ(geo_derive_public_key_from_private_key(sk.data(), sk.size(), pub_expected.data(), pub_expected.size(), &pub_expected_len), GEO_OK);
+
+    size_t pub_len = 0;
+    EXPECT_EQ(geo_tx_get_input_pubkey(rt.tx, 0, nullptr, 0, &pub_len), GEO_ERR_BUFFER_TOO_SMALL);
+    EXPECT_EQ(pub_len, static_cast<size_t>(LIBGEO_PUBLIC_KEY_LEN));
+    std::vector<uint8_t> pub_got(pub_len);
+    EXPECT_EQ(geo_tx_get_input_pubkey(rt.tx, 0, pub_got.data(), pub_got.size(), &pub_len), GEO_OK);
+    EXPECT_TRUE(pub_got == pub_expected);
+
+    size_t sig_len = 0;
+    EXPECT_EQ(geo_tx_get_input_signature(rt.tx, 0, nullptr, 0, &sig_len), GEO_ERR_BUFFER_TOO_SMALL);
+    EXPECT_TRUE(sig_len > 8);
+    std::vector<uint8_t> sig_got(sig_len);
+    EXPECT_EQ(geo_tx_get_input_signature(rt.tx, 0, sig_got.data(), sig_got.size(), &sig_len), GEO_OK);
+    EXPECT_TRUE(std::memcmp(sig_got.data(), "F512", 4) == 0);
+
+    uint8_t signing_hash[32] = {0};
+    EXPECT_EQ(geo_tx_signing_hash(rt.tx, signing_hash), GEO_OK);
+    int sig_valid = 0;
+    EXPECT_EQ(geo_tx_verify_input_signature(signing_hash, 0, sig_got.data(), sig_len, &sig_valid), GEO_OK);
+    EXPECT_EQ(sig_valid, 1);
+
+    uint8_t sig_hash[32] = {0};
+    EXPECT_EQ(geo_tx_get_input_signature_hash(rt.tx, 0, sig_hash), GEO_OK);
+    uint8_t zero32[32] = {0};
+    EXPECT_TRUE(std::memcmp(sig_hash, zero32, 32) != 0);
+
+    // ANGLE_COMMITMENT raw signature getter
+    TxGuard angle;
+    EXPECT_EQ(geo_tx_new(&angle.tx), GEO_OK);
+    EXPECT_EQ(geo_tx_set_header(angle.tx, 2, 1 /* ANGLE_COMMITMENT */, 1700001235ULL, 0), GEO_OK);
+    EXPECT_EQ(geo_tx_add_input(angle.tx, prev.data(), 0, 0xFFFFFFFFu), GEO_OK);
+    const std::array<uint8_t, 12> angle_sig = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0xAA, 0x55};
+    EXPECT_EQ(geo_tx_set_input_signature(angle.tx, 0, angle_sig.data(), angle_sig.size()), GEO_OK);
+    size_t angle_len = 0;
+    EXPECT_EQ(geo_tx_get_input_signature(angle.tx, 0, nullptr, 0, &angle_len), GEO_ERR_BUFFER_TOO_SMALL);
+    EXPECT_EQ(angle_len, angle_sig.size());
+    std::array<uint8_t, 12> angle_got{};
+    EXPECT_EQ(geo_tx_get_input_signature(angle.tx, 0, angle_got.data(), angle_got.size(), &angle_len), GEO_OK);
+    EXPECT_TRUE(angle_got == angle_sig);
+}
+
+// Stage 2: multi-threaded concurrent crypto & error-isolation stress test
+void test_stage2_multithreaded_stress() {
+    std::vector<std::thread> threads;
+    std::atomic<int> thread_failures{0};
+    for (int t = 0; t < 6; ++t) {
+        threads.emplace_back([t, &thread_failures]() {
+            if (geo_init() != GEO_OK) {
+                ++thread_failures;
+                return;
+            }
+            for (int i = 0; i < 6; ++i) {
+                uint8_t sk[LIBGEO_PRIVATE_KEY_LEN] = {0};
+                if (geo_generate_private_key(sk) != GEO_OK) {
+                    ++thread_failures;
+                    return;
+                }
+                char addr[LIBGEO_ADDRESS_MAX_LEN] = {0};
+                if (geo_derive_address_from_private_key(sk, sizeof(sk), addr, sizeof(addr)) != GEO_OK) {
+                    ++thread_failures;
+                    return;
+                }
+                const auto msg = make_seed(static_cast<uint8_t>(t * 17 + i));
+                uint8_t sig[LIBGEO_MAX_SIGNATURE_SIZE] = {0};
+                size_t sig_len = 0;
+                if (geo_sign_digest32_recoverable(msg.data(), sk, sizeof(sk), sig, sizeof(sig), &sig_len) != GEO_OK) {
+                    ++thread_failures;
+                    return;
+                }
+                int valid = 0;
+                char rec[LIBGEO_ADDRESS_MAX_LEN] = {0};
+                if (geo_verify_signed_message(msg.data(), sig, sig_len, &valid) != GEO_OK || valid != 1) {
+                    ++thread_failures;
+                    return;
+                }
+                if (geo_recover_signer_address(msg.data(), sig, sig_len, rec, sizeof(rec)) != GEO_OK ||
+                    std::strcmp(addr, rec) != 0) {
+                    ++thread_failures;
+                    return;
+                }
+                // Deliberate error on one thread must not affect others
+                if (t == 0 && i == 0) {
+                    (void)geo_tx_new(nullptr);
+                    if (geo_last_error()[0] == '\0') {
+                        ++thread_failures;
+                        return;
+                    }
+                    geo_clear_last_error();
+                }
+                geo_secure_zero(sk, sizeof(sk));
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    EXPECT_EQ(thread_failures.load(), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -518,6 +794,10 @@ int main() {
     test_sign_input_inplace_validation();
     test_last_error_safety();
     test_api_version_and_recover();
+    test_stage2_metadata_and_utils();
+    test_stage2_keys_and_pubkey_derivation();
+    test_stage2_tx_getters_and_fees();
+    test_stage2_multithreaded_stress();
 
     if (g_failures != 0) {
         std::cerr << "test_libgeo: " << g_failures << " failure(s)\n";
