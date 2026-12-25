@@ -48,7 +48,7 @@
       "seed_hex": "7683909daab7c4d1deebf805121f2c394653606d7a8794a1aebbc8d5e2effc09"
     }
   ],
-  "libgeo_version": "0.3.0",
+  "libgeo_version": "0.3.1",
   "multisig": [
     {
       "address": "GEOM3KxXrY7U82XVe5oGd1CByrYUqyw6RrUKb9",

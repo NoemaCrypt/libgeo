@@ -12,7 +12,7 @@ final class LibGeoSwiftTests: XCTestCase {
 
     func testMetadataAndSha256() throws {
         XCTAssertEqual(LibGeo.apiVersion, 1)
-        XCTAssertEqual(LibGeo.versionString, "0.3.0")
+        XCTAssertEqual(LibGeo.versionString, "0.3.1")
         try LibGeo.initialize()
         XCTAssertGreaterThan(LibGeo.maxSignatureSize, 100)
         XCTAssertEqual(LibGeo.maxRawTxSize, 100_000)

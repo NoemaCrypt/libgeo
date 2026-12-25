@@ -22,7 +22,7 @@ cmake --install out/build/linux-release --prefix /usr/local
 
 ### CMake (`find_package`)
 ```cmake
-find_package(libgeo 0.3.0 REQUIRED)
+find_package(libgeo 0.3.1 REQUIRED)
 target_link_libraries(my_app PRIVATE libgeo::geo)
 ```
 
@@ -33,7 +33,7 @@ cc main.c $(pkg-config --cflags --libs libgeo)
 
 ## Public C API
 
-Header: `include/libgeo/libgeo.h` (`LIBGEO_API_VERSION = 1`, version `0.3.0`, `SONAME = libgeo.so.1`, symbol versions `LIBGEO_1.0` + `LIBGEO_1.1` + `LIBGEO_1.2`).
+Header: `include/libgeo/libgeo.h` (`LIBGEO_API_VERSION = 1`, version `0.3.1`, `SONAME = libgeo.so.1`, symbol versions `LIBGEO_1.0` + `LIBGEO_1.1` + `LIBGEO_1.2`).
 
 - Metadata, lifecycle & utils: `geo_api_version`, `geo_version_string`, `geo_init`, `geo_strerror`, `geo_last_error`, `geo_clear_last_error`, `geo_max_signature_size`, `geo_max_raw_tx_size`, `geo_public_key_size`, `geo_secure_zero`
 - Hashing, keys & addresses: `geo_sha256`, `geo_generate_private_key`, `geo_derive_public_key_from_private_key`, `geo_address_from_public_key`, `geo_verify_address`, `geo_derive_address_from_private_key`
@@ -58,7 +58,7 @@ Header: `include/libgeo/libgeo.h` (`LIBGEO_API_VERSION = 1`, version `0.3.0`, `S
 
 ## Examples, Golden Vectors & Fuzzing
 
-- **C11 examples** (`examples/`): `quickstart_wallet.c`, `nft_and_geometry.c` (consumed via `find_package(libgeo 0.3.0 REQUIRED)`).
+- **C11 examples** (`examples/`): `quickstart_wallet.c`, `nft_and_geometry.c` (consumed via `find_package(libgeo 0.3.1 REQUIRED)`).
 - **Golden JSON vectors**: `tests/vectors/libgeo_vectors.json`, verified automatically by `test_vectors` in `ctest`.
 - **libFuzzer targets** (requires Clang):
   ```bash

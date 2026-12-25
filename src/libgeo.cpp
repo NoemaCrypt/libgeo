@@ -72,7 +72,7 @@ static_assert(LIBGEO_MAX_SIGNATURE_SIZE == geocoin::consensus::params::MAX_SIGNA
 static_assert(LIBGEO_MAX_TX_SIZE == geocoin::consensus::params::MAX_TX_SIZE);
 static_assert(LIBGEO_COIN == geocoin::COIN);
 
-constexpr const char* kLibGeoVersionString = "0.3.0";
+constexpr const char* kLibGeoVersionString = "0.3.1";
 constexpr size_t kMaxGeometryJsonBytes = 256u * 1024u;
 constexpr size_t kMaxJsonNestingDepth = 32u;
 constexpr int64_t kMaxCoinSupplyAngles = 21000000LL * geocoin::COIN;

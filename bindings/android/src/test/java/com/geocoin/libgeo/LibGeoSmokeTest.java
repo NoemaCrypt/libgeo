@@ -35,7 +35,7 @@ public final class LibGeoSmokeTest {
         // 1. Metadata, init, limits, clearLastError
         check(LibGeo.apiVersion() == 1, "apiVersion == 1");
         String ver = LibGeo.versionString();
-        check(ver != null && ver.equals("0.3.0"), "versionString == 0.3.0, got " + ver);
+        check(ver != null && ver.equals("0.3.1"), "versionString == 0.3.1, got " + ver);
         check(LibGeo.init(), "init() succeeded");
         check(LibGeo.maxSignatureSize() > 100 && LibGeo.maxSignatureSize() <= 4096, "maxSignatureSize bounds");
         check(LibGeo.maxRawTxSize() == 100000, "maxRawTxSize == 100000");

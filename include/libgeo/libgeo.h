@@ -25,7 +25,7 @@ extern "C" {
 /** Semantic library version (matches libgeo.so version / CMake project version). */
 #define LIBGEO_VERSION_MAJOR 0
 #define LIBGEO_VERSION_MINOR 3
-#define LIBGEO_VERSION_PATCH 0
+#define LIBGEO_VERSION_PATCH 1
 
 /** Fixed protocol / buffer bounds guaranteed by libgeo. */
 #define LIBGEO_ADDRESS_MAX_LEN        128
@@ -62,7 +62,7 @@ typedef struct geo_sha256_ctx_t geo_sha256_ctx_t;
 /** Returns LIBGEO_API_VERSION. Thread-safe. */
 LIBGEO_API uint32_t geo_api_version(void);
 
-/** Returns a static NUL-terminated semantic version string (e.g. "0.3.0"). Thread-safe. */
+/** Returns a static NUL-terminated semantic version string (e.g. "0.3.1"). Thread-safe. */
 LIBGEO_API const char* geo_version_string(void);
 
 /**

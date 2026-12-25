@@ -515,7 +515,7 @@ void test_api_version_and_recover() {
 void test_stage2_metadata_and_utils() {
     EXPECT_EQ(geo_init(), GEO_OK);
     EXPECT_EQ(geo_api_version(), static_cast<uint32_t>(LIBGEO_API_VERSION));
-    EXPECT_TRUE(std::strcmp(geo_version_string(), "0.3.0") == 0);
+    EXPECT_TRUE(std::strcmp(geo_version_string(), "0.3.1") == 0);
     EXPECT_EQ(geo_max_signature_size(), static_cast<size_t>(LIBGEO_MAX_SIGNATURE_SIZE));
     EXPECT_EQ(geo_max_raw_tx_size(), static_cast<size_t>(LIBGEO_MAX_TX_SIZE));
     EXPECT_EQ(geo_public_key_size(), static_cast<size_t>(LIBGEO_PUBLIC_KEY_LEN));
