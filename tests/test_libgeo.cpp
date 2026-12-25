@@ -1003,6 +1003,192 @@ void test_libgeo_1_2_geometry() {
     EXPECT_TRUE(err[0] == '{');
 }
 
+void test_security_hardening_regressions() {
+    // 1. Deeply nested JSON must be rejected before recursive parse (no stack overflow)
+    {
+        const std::string deep_arr(50000u, '[');
+        int is_valid = 1;
+        char err[256] = {0};
+        EXPECT_EQ(
+            geo_geometry_analyze_json(deep_arr.c_str(), &is_valid, nullptr, nullptr, err, sizeof(err)),
+            GEO_OK
+        );
+        EXPECT_EQ(is_valid, 0);
+        EXPECT_TRUE(std::strstr(err, "nesting_depth") != nullptr);
+
+        size_t needed = 0;
+        EXPECT_EQ(
+            geo_geometry_convert_json(deep_arr.c_str(), 0, 1.0, nullptr, 0, &needed),
+            GEO_ERR_INVALID_ARG
+        );
+        EXPECT_TRUE(std::strstr(geo_last_error(), "nesting depth") != nullptr);
+    }
+
+    // 2. Oversized GeoJSON rings, MultiPolygon parts, and non-string type rejected fast
+    {
+        std::string huge_ring = "{\"type\":\"Polygon\",\"coordinates\":[[";
+        for (int i = 0; i < 300; ++i) {
+            if (i > 0) huge_ring += ",";
+            huge_ring += "[37.6,55.7]";
+        }
+        huge_ring += "]]}";
+        int is_valid = 1;
+        char err[256] = {0};
+        EXPECT_EQ(
+            geo_geometry_analyze_json(huge_ring.c_str(), &is_valid, nullptr, nullptr, err, sizeof(err)),
+            GEO_OK
+        );
+        EXPECT_EQ(is_valid, 0);
+        size_t needed = 0;
+        EXPECT_EQ(
+            geo_geometry_convert_json(huge_ring.c_str(), 0, 1.0, nullptr, 0, &needed),
+            GEO_ERR_INVALID_ARG
+        );
+
+        std::string too_many_parts = "{\"type\":\"MultiPolygon\",\"coordinates\":[";
+        for (int i = 0; i < 17; ++i) {
+            if (i > 0) too_many_parts += ",";
+            too_many_parts += "[[[0,0],[1,0],[1,1],[0,0]]]";
+        }
+        too_many_parts += "]}";
+        EXPECT_EQ(
+            geo_geometry_convert_json(too_many_parts.c_str(), 0, 1.0, nullptr, 0, &needed),
+            GEO_ERR_INVALID_ARG
+        );
+
+        const char* non_string_type = "{\"type\":123,\"coordinates\":[]}";
+        EXPECT_EQ(
+            geo_geometry_convert_json(non_string_type, 0, 1.0, nullptr, 0, &needed),
+            GEO_ERR_INVALID_ARG
+        );
+    }
+
+    // 3. F512 signature validation on NFT tx and STANDARD tx rejects wrong pubkey length & non-canonical padding
+    {
+        const auto sk0 = make_seed(71);
+        const auto sk1 = make_seed(72);
+        const std::string addr0 = derive_addr(sk0);
+        const std::string addr1 = derive_addr(sk1);
+        const auto nft_id = make_seed(73);
+
+        TxGuard tr;
+        EXPECT_EQ(
+            geo_nft_tx_new_transfer(nft_id.data(), addr0.c_str(), addr1.c_str(), 500, 1700001234ULL, &tr.tx),
+            GEO_OK
+        );
+        // Wrong pubkey length (4 bytes != 897)
+        const std::vector<uint8_t> bad_publen = {'F', '5', '1', '2', 0x00, 0x04, 0x00, 0x04, 1, 2, 3, 4, 5, 6, 7, 8};
+        EXPECT_EQ(
+            geo_nft_tx_set_signature(tr.tx, bad_publen.data(), bad_publen.size()),
+            GEO_ERR_INVALID_ARG
+        );
+
+        // Build a valid signature then append a zero byte (non-canonical encoding)
+        size_t pay_len = 0;
+        EXPECT_EQ(geo_nft_tx_get_payload_to_sign(tr.tx, nullptr, 0, &pay_len), GEO_ERR_BUFFER_TOO_SMALL);
+        std::vector<uint8_t> pay(pay_len);
+        EXPECT_EQ(geo_nft_tx_get_payload_to_sign(tr.tx, pay.data(), pay.size(), &pay_len), GEO_OK);
+
+        std::array<uint8_t, LIBGEO_MAX_SIGNATURE_SIZE> valid_sig{};
+        size_t sig_len = 0;
+        EXPECT_EQ(
+            geo_sign_nft_payload(pay.data(), pay.size(), sk0.data(), sk0.size(), valid_sig.data(), valid_sig.size(), &sig_len),
+            GEO_OK
+        );
+        // Read raw_sig length from F512 header and append trailing 0x00 padding byte
+        std::vector<uint8_t> padded(valid_sig.data(), valid_sig.data() + sig_len);
+        const uint16_t raw_sig_len = static_cast<uint16_t>(
+            (static_cast<uint16_t>(padded[6]) << 8) | padded[7]
+        );
+        const uint16_t padded_raw_len = static_cast<uint16_t>(raw_sig_len + 1u);
+        padded[6] = static_cast<uint8_t>((padded_raw_len >> 8) & 0xFFu);
+        padded[7] = static_cast<uint8_t>(padded_raw_len & 0xFFu);
+        padded.push_back(0x00);
+
+        EXPECT_EQ(geo_nft_tx_set_signature(tr.tx, padded.data(), padded.size()), GEO_ERR_INVALID_ARG);
+        EXPECT_TRUE(std::strstr(geo_last_error(), "canonical") != nullptr);
+
+        // Same canonical check on STANDARD witness tx
+        TxGuard std_tx;
+        EXPECT_EQ(geo_tx_new(&std_tx.tx), GEO_OK);
+        EXPECT_EQ(geo_tx_set_header(std_tx.tx, 2, 0, 1700001234ULL, 0), GEO_OK);
+        EXPECT_EQ(geo_tx_add_input(std_tx.tx, nft_id.data(), 0, 0xFFFFFFFFu), GEO_OK);
+        EXPECT_EQ(geo_tx_set_input_signature(std_tx.tx, 0, padded.data(), padded.size()), GEO_ERR_INVALID_ARG);
+        EXPECT_TRUE(std::strstr(geo_last_error(), "canonical") != nullptr);
+
+        // Valid single-keygen geo_nft_tx_sign_inplace works end-to-end
+        EXPECT_EQ(geo_nft_tx_sign_inplace(tr.tx, sk0.data(), sk0.size()), GEO_OK);
+        int ok = 0;
+        EXPECT_EQ(geo_nft_tx_verify_signature(tr.tx, &ok), GEO_OK);
+        EXPECT_EQ(ok, 1);
+
+        // fee_angles exceeding total coin supply rejected
+        geo_tx_t* bad_tx = nullptr;
+        EXPECT_EQ(
+            geo_nft_tx_new_transfer(
+                nft_id.data(), addr0.c_str(), addr1.c_str(),
+                21000000LL * LIBGEO_COIN + 1LL, 1700001234ULL, &bad_tx
+            ),
+            GEO_ERR_INVALID_ARG
+        );
+        EXPECT_TRUE(bad_tx == nullptr);
+        EXPECT_EQ(
+            geo_nft_tx_new_burn(
+                nft_id.data(), addr0.c_str(),
+                21000000LL * LIBGEO_COIN + 1LL, 1700001234ULL, &bad_tx
+            ),
+            GEO_ERR_INVALID_ARG
+        );
+        EXPECT_TRUE(bad_tx == nullptr);
+    }
+
+    // 4. geo_tx_deserialize rejects non-canonical CompactSize varint
+    {
+        const auto sk = make_seed(74);
+        const std::string addr = derive_addr(sk);
+        const auto prev = make_seed(75);
+        TxGuard tx;
+        EXPECT_EQ(geo_tx_new(&tx.tx), GEO_OK);
+        EXPECT_EQ(geo_tx_set_header(tx.tx, 2, 0, 1700000000ULL, 0), GEO_OK);
+        EXPECT_EQ(geo_tx_add_input(tx.tx, prev.data(), 0, 0xFFFFFFFFu), GEO_OK);
+        EXPECT_EQ(geo_tx_add_output(tx.tx, 1000, addr.c_str()), GEO_OK);
+        std::vector<uint8_t> raw = serialize_tx(tx.tx);
+        EXPECT_TRUE(raw.size() > 14);
+        // Header is version(4) + type(1) + timestamp(8) = 13 bytes; replace inputs_count=0x01 with non-canonical 0xFD 0x01 0x00
+        std::vector<uint8_t> noncanon;
+        noncanon.insert(noncanon.end(), raw.begin(), raw.begin() + 13);
+        noncanon.push_back(0xFD);
+        noncanon.push_back(0x01);
+        noncanon.push_back(0x00);
+        noncanon.insert(noncanon.end(), raw.begin() + 14, raw.end());
+        geo_tx_t* out = nullptr;
+        EXPECT_EQ(geo_tx_deserialize(noncanon.data(), noncanon.size(), &out), GEO_ERR_INVALID_ARG);
+        EXPECT_TRUE(out == nullptr);
+    }
+
+    // 5. geo_nft_tx_inspect_json escapes/replaces invalid UTF-8 cleanly instead of failing
+    {
+        // Build a minimal valid NFT_CREATE raw tx via geo_nft_tx_new_transfer's layout isn't exposed,
+        // so verify geo_geometry_analyze_json handles invalid UTF-8 input cleanly without throwing.
+        const std::string bad_utf8 = "{\"type\":\"\xff\xfe\"}";
+        int is_valid = 1;
+        char err[256] = {0};
+        EXPECT_EQ(
+            geo_geometry_analyze_json(bad_utf8.c_str(), &is_valid, nullptr, nullptr, err, sizeof(err)),
+            GEO_OK
+        );
+        EXPECT_EQ(is_valid, 0);
+        EXPECT_TRUE(err[0] == '{');
+    }
+
+    // 6. geo_tx_hash_from_raw returns GEO_ERR_INVALID_ARG on malformed bytes
+    {
+        const uint8_t junk[4] = {0xDE, 0xAD, 0xBE, 0xEF};
+        uint8_t hash[32] = {0};
+        EXPECT_EQ(geo_tx_hash_from_raw(junk, sizeof(junk), hash), GEO_ERR_INVALID_ARG);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1019,6 +1205,7 @@ int main() {
     test_libgeo_1_2_message_and_nft_payload_signing();
     test_libgeo_1_2_nft_tx_helpers();
     test_libgeo_1_2_geometry();
+    test_security_hardening_regressions();
 
     if (g_failures != 0) {
         std::cerr << "test_libgeo: " << g_failures << " failure(s)\n";

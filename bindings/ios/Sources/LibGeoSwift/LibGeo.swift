@@ -263,6 +263,9 @@ public enum LibGeo {
                 free(ptr)
             }
         }
+        guard cStrings.allSatisfy({ $0 != nil }) else {
+            throw GeoError.failed(code: Int32(GEO_ERR_INTERNAL.rawValue), message: "out of memory")
+        }
 
         var ptrs = cStrings.map { UnsafePointer<CChar>($0) }
         let code = ptrs.withUnsafeMutableBufferPointer { buf in
@@ -545,6 +548,9 @@ public enum LibGeo {
         }
         if probe != GEO_ERR_BUFFER_TOO_SMALL {
             try checkStatus(probe)
+        }
+        guard needed > 0 else {
+            return ""
         }
         var out = [CChar](repeating: 0, count: needed)
         var written: Int = 0
@@ -961,6 +967,9 @@ public final class GeoTransaction {
         let probe = geo_nft_tx_inspect_json(tx, nil, 0, &needed)
         if probe != GEO_ERR_BUFFER_TOO_SMALL {
             try checkStatus(probe)
+        }
+        guard needed > 0 else {
+            return ""
         }
         var out = [CChar](repeating: 0, count: needed)
         var written: Int = 0
