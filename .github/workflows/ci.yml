@@ -23,7 +23,7 @@ jobs:
             -DLIBGEO_BUILD_SHARED=ON -DLIBGEO_BUILD_STATIC=ON -DLIBGEO_BUILD_TESTS=ON
           cmake --build build -j
 
-      - name: Run CTest (unit + golden vectors)
+      - name: Run CTest (unit, golden vectors and geometry)
         run: ctest --test-dir build --output-on-failure
 
       - name: Verify exported symbol surface
@@ -44,6 +44,20 @@ jobs:
           LD_LIBRARY_PATH="$PWD/dist/lib:$PWD/dist/lib/x86_64-linux-gnu" ./build-examples/nft_and_geometry
           PKG_CONFIG_PATH="$PWD/dist/lib/pkgconfig:$PWD/dist/lib/x86_64-linux-gnu/pkgconfig" \
             cc examples/quickstart_wallet.c $(PKG_CONFIG_PATH="$PWD/dist/lib/pkgconfig:$PWD/dist/lib/x86_64-linux-gnu/pkgconfig" pkg-config --cflags --libs libgeo) -o build-examples/pkg_check
+
+      - name: Verify installed static SDK with C-only consumers
+        run: |
+          cmake -S . -B build -DLIBGEO_BUILD_SHARED=OFF -DLIBGEO_BUILD_STATIC=ON
+          cmake --build build -j
+          ctest --test-dir build --output-on-failure
+          cmake --install build --prefix "$PWD/dist-static"
+          cmake -S examples -B examples-static -G Ninja -DCMAKE_PREFIX_PATH="$PWD/dist-static"
+          cmake --build examples-static -j
+          ./examples-static/quickstart_wallet
+          ./examples-static/nft_and_geometry
+          export PKG_CONFIG_PATH="$PWD/dist-static/lib/pkgconfig:$PWD/dist-static/lib/x86_64-linux-gnu/pkgconfig"
+          cc examples/quickstart_wallet.c $(pkg-config --static --cflags --libs libgeo) -o examples-static/pkg_check
+          ./examples-static/pkg_check
 
   linux-sanitizers:
     runs-on: ubuntu-24.04
@@ -125,7 +139,7 @@ jobs:
             bindings/android/src/main/java/com/geocoin/libgeo/LibGeo.java \
             bindings/android/src/main/java/com/geocoin/libgeo/GeoTransaction.java \
             bindings/android/src/test/java/com/geocoin/libgeo/LibGeoSmokeTest.java
-          java -cp jni-classes -Djava.library.path=jni-libs com.geocoin.libgeo.LibGeoSmokeTest
+          java -Xcheck:jni -cp jni-classes -Djava.library.path=jni-libs com.geocoin.libgeo.LibGeoSmokeTest
 
   windows-msvc:
     runs-on: windows-latest

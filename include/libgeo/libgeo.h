@@ -35,6 +35,7 @@ extern "C" {
 #define LIBGEO_MAX_SIGNATURE_SIZE     4096
 #define LIBGEO_MAX_TX_SIZE            100000
 #define LIBGEO_MAX_SIGNED_MESSAGE_LEN 65536
+#define LIBGEO_MAX_GEOMETRY_JSON_BYTES 262144
 #define LIBGEO_COIN                   100000000LL
 
 /** Canonical GeoCoin transaction type identifiers. */
@@ -236,6 +237,8 @@ LIBGEO_API geo_status_t geo_tx_estimate_min_fee(
 
 /* === Transaction object API === */
 
+/** All transaction constructors set a non-NULL tx_out to NULL on failure. */
+
 LIBGEO_API geo_status_t geo_tx_new(geo_tx_t** tx_out);
 LIBGEO_API void geo_tx_free(geo_tx_t* tx);
 
@@ -245,6 +248,11 @@ LIBGEO_API geo_status_t geo_tx_deserialize(
     geo_tx_t** tx_out
 );
 
+/**
+ * A NULL or undersized output buffer returns GEO_ERR_BUFFER_TOO_SMALL and
+ * the required byte count. Transactions larger than LIBGEO_MAX_TX_SIZE
+ * return GEO_ERR_INVALID_ARG and a zero byte count.
+ */
 LIBGEO_API geo_status_t geo_tx_serialize(
     const geo_tx_t* tx,
     uint8_t* out_raw_tx,
@@ -252,7 +260,7 @@ LIBGEO_API geo_status_t geo_tx_serialize(
     size_t* out_written
 );
 
-/** Returns the exact serialized byte size of `tx` without copying into an output buffer. */
+/** Returns the exact byte count, subject to the same size limit as geo_tx_serialize. */
 LIBGEO_API geo_status_t geo_tx_serialized_size(
     const geo_tx_t* tx,
     size_t* size_out
@@ -530,8 +538,11 @@ LIBGEO_API geo_status_t geo_nft_tx_inspect_json(
 /**
  * Validates and measures a native GeoCoin geometry JSON ({"parts":[...]}) or
  * RFC 7946 GeoJSON Polygon/MultiPolygon using GeographicLib WGS84 geodesics.
+ * GeoJSON is imported with a one-metre tolerance. Input is limited to
+ * LIBGEO_MAX_GEOMETRY_JSON_BYTES bytes and 32 levels of JSON nesting.
  * Optional outputs may be NULL. On validation failure sets *is_valid=0 and
  * writes a structured JSON issue object to error_json_out if provided.
+ * Small buffers receive just the code, then {} or an empty string if needed.
  */
 LIBGEO_API geo_status_t geo_geometry_analyze_json(
     const char* geometry_json,
@@ -546,6 +557,10 @@ LIBGEO_API geo_status_t geo_geometry_analyze_json(
  * Converts between native GeoCoin geometry JSON (nanodegrees) and RFC 7946 GeoJSON.
  * - to_geojson != 0: native -> GeoJSON (subdividing geodesic arcs to tolerance_m)
  * - to_geojson == 0: GeoJSON -> native (with tolerance_m)
+ * Accepts 0.001 to 1000 metres. Nonpositive or nonfinite values select 1 m.
+ * GeoJSON rings must be closed and cut at the antimeridian. Import may add
+ * vertices to approximate straight segments within the native 256-vertex limit.
+ * Display GeoJSON may contain more vertices than can be imported.
  * Sets *json_written to the required buffer size INCLUDING the trailing NUL byte.
  */
 LIBGEO_API geo_status_t geo_geometry_convert_json(

@@ -73,7 +73,7 @@ static_assert(LIBGEO_MAX_TX_SIZE == geocoin::consensus::params::MAX_TX_SIZE);
 static_assert(LIBGEO_COIN == geocoin::COIN);
 
 constexpr const char* kLibGeoVersionString = "0.3.1";
-constexpr size_t kMaxGeometryJsonBytes = 256u * 1024u;
+constexpr size_t kMaxGeometryJsonBytes = LIBGEO_MAX_GEOMETRY_JSON_BYTES;
 constexpr size_t kMaxJsonNestingDepth = 32u;
 constexpr int64_t kMaxCoinSupplyAngles = 21000000LL * geocoin::COIN;
 
@@ -194,145 +194,10 @@ bool extract_nft_signing_payload(
     return false;
 }
 
-int64_t deg_to_ndeg_checked(double deg, double min_deg, double max_deg, const char* axis_name) {
-    if (!std::isfinite(deg) || deg < min_deg || deg > max_deg) {
-        throw std::invalid_argument(std::string(axis_name) + " out of WGS84 bounds");
-    }
-    return static_cast<int64_t>(std::llround(deg * 1e9));
-}
-
-geocoin::nft::coordinates::Ring geojson_ring_to_native(
-    const nlohmann::json& ring_json,
-    size_t& total_vertices
-) {
-    if (!ring_json.is_array() || ring_json.size() < 3u) {
-        throw std::invalid_argument("GeoJSON ring must be an array of coordinates");
-    }
-    if (ring_json.size() > geocoin::nft::coordinates::kMaxGeometryVertices + 1u) {
-        throw std::invalid_argument("GeoJSON ring exceeds maximum vertex limit");
-    }
-    geocoin::nft::coordinates::Ring ring;
-    ring.reserve(ring_json.size());
-    for (const auto& coord : ring_json) {
-        if (!coord.is_array() || coord.size() < 2u || !coord[0].is_number() || !coord[1].is_number()) {
-            throw std::invalid_argument("GeoJSON coordinate must be [lon, lat]");
-        }
-        const int64_t lon_ndeg = deg_to_ndeg_checked(coord[0].get<double>(), -180.0, 180.0, "longitude");
-        const int64_t lat_ndeg = deg_to_ndeg_checked(coord[1].get<double>(), -90.0, 90.0, "latitude");
-        ring.push_back(geocoin::nft::coordinates::Point{lat_ndeg, lon_ndeg});
-    }
-    if (ring.size() >= 2u && ring.front() == ring.back()) {
-        ring.pop_back();
-    }
-    if (ring.size() < geocoin::nft::coordinates::kMinRingVertices) {
-        throw std::invalid_argument("GeoJSON ring has fewer than 3 distinct vertices");
-    }
-    if (ring.size() > geocoin::nft::coordinates::kMaxGeometryVertices - total_vertices) {
-        throw std::invalid_argument("GeoJSON geometry exceeds maximum total vertex limit");
-    }
-    total_vertices += ring.size();
-    return ring;
-}
-
-geocoin::nft::coordinates::Polygon geojson_polygon_coords_to_native(
-    const nlohmann::json& rings_json,
-    size_t& total_rings,
-    size_t& total_vertices
-) {
-    if (!rings_json.is_array() || rings_json.empty()) {
-        throw std::invalid_argument("GeoJSON Polygon coordinates must be a non-empty array of rings");
-    }
-    if (rings_json.size() > geocoin::nft::coordinates::kMaxGeometryRings - total_rings) {
-        throw std::invalid_argument("GeoJSON geometry exceeds maximum ring limit");
-    }
-    total_rings += rings_json.size();
-    geocoin::nft::coordinates::Polygon poly;
-    poly.exterior = geojson_ring_to_native(rings_json[0], total_vertices);
-    poly.holes.reserve(rings_json.size() - 1u);
-    for (size_t i = 1; i < rings_json.size(); ++i) {
-        poly.holes.push_back(geojson_ring_to_native(rings_json[i], total_vertices));
-    }
-    return poly;
-}
-
-geocoin::nft::coordinates::Geometry geojson_to_native_simple(const nlohmann::json& j) {
-    const nlohmann::json* geom_obj = &j;
-    if (j.is_object() && j.contains("type") && j["type"].is_string() &&
-        j["type"].get_ref<const std::string&>() == "Feature") {
-        if (!j.contains("geometry") || !j["geometry"].is_object()) {
-            throw std::invalid_argument("GeoJSON Feature missing geometry object");
-        }
-        geom_obj = &j["geometry"];
-    }
-    if (!geom_obj->is_object()) {
-        throw std::invalid_argument("GeoJSON geometry must be an object");
-    }
-    if (!geom_obj->contains("type") || !(*geom_obj)["type"].is_string()) {
-        throw std::invalid_argument("GeoJSON geometry type must be a string");
-    }
-    const std::string& type = (*geom_obj)["type"].get_ref<const std::string&>();
-    if (!geom_obj->contains("coordinates")) {
-        throw std::invalid_argument("GeoJSON geometry missing coordinates");
-    }
-    const auto& coords = (*geom_obj)["coordinates"];
-    geocoin::nft::coordinates::Geometry out;
-    out.polygons.clear();
-    size_t total_rings = 0;
-    size_t total_vertices = 0;
-    if (type == "Polygon") {
-        out.polygons.push_back(geojson_polygon_coords_to_native(coords, total_rings, total_vertices));
-    } else if (type == "MultiPolygon") {
-        if (!coords.is_array() || coords.empty()) {
-            throw std::invalid_argument("GeoJSON MultiPolygon coordinates must be non-empty");
-        }
-        if (coords.size() > geocoin::nft::coordinates::kMaxGeometryParts) {
-            throw std::invalid_argument("GeoJSON MultiPolygon exceeds maximum part limit");
-        }
-        out.polygons.reserve(coords.size());
-        for (const auto& poly_coords : coords) {
-            out.polygons.push_back(geojson_polygon_coords_to_native(poly_coords, total_rings, total_vertices));
-        }
-    } else {
-        throw std::invalid_argument("GeoJSON type must be Polygon, MultiPolygon, or Feature");
-    }
-    return out;
-}
-
-nlohmann::json native_ring_to_geojson(const geocoin::nft::coordinates::Ring& ring) {
-    nlohmann::json out = nlohmann::json::array();
-    for (const auto& p : ring) {
-        out.push_back({static_cast<double>(p.lon_ndeg) / 1e9, static_cast<double>(p.lat_ndeg) / 1e9});
-    }
-    if (!ring.empty()) {
-        out.push_back({static_cast<double>(ring.front().lon_ndeg) / 1e9, static_cast<double>(ring.front().lat_ndeg) / 1e9});
-    }
-    return out;
-}
-
-nlohmann::json native_to_geojson_simple(const geocoin::nft::coordinates::Geometry& geom) {
-    if (geom.polygons.size() == 1u) {
-        nlohmann::json coords = nlohmann::json::array();
-        coords.push_back(native_ring_to_geojson(geom.polygons[0].exterior));
-        for (const auto& hole : geom.polygons[0].holes) {
-            coords.push_back(native_ring_to_geojson(hole));
-        }
-        return {{"type", "Polygon"}, {"coordinates", std::move(coords)}};
-    }
-    nlohmann::json multi = nlohmann::json::array();
-    for (const auto& poly : geom.polygons) {
-        nlohmann::json coords = nlohmann::json::array();
-        coords.push_back(native_ring_to_geojson(poly.exterior));
-        for (const auto& hole : poly.holes) {
-            coords.push_back(native_ring_to_geojson(hole));
-        }
-        multi.push_back(std::move(coords));
-    }
-    return {{"type", "MultiPolygon"}, {"coordinates", std::move(multi)}};
-}
-
-geocoin::nft::coordinates::Geometry parse_geometry_auto(const nlohmann::json& j, double /*tolerance_m*/) {
+// Both readers validate and canonicalize before returning.
+geocoin::nft::coordinates::Geometry parse_geometry_auto(const nlohmann::json& j, double tolerance_m) {
     if (j.is_object() && j.contains("type")) {
-        return geojson_to_native_simple(j);
+        return geocoin::nft::coordinates::geometry_from_geojson(j, tolerance_m);
     }
     return geocoin::nft::coordinates::geometry_from_json(j);
 }
@@ -381,6 +246,22 @@ geo_status_t write_bytes(
     }
     std::memcpy(dst, src, src_len);
     return GEO_OK;
+}
+
+geo_status_t serialize_checked(const geo_tx_t* tx, geocoin::bytes& raw) {
+    try {
+        raw = tx->tx.serialize();
+        if (raw.size() > LIBGEO_MAX_TX_SIZE) {
+            return set_error(GEO_ERR_INVALID_ARG, "transaction exceeds maximum allowed size");
+        }
+        return GEO_OK;
+    } catch (const std::bad_alloc& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
+    } catch (const std::exception& e) {
+        return set_error(GEO_ERR_INVALID_ARG, e.what());
+    } catch (...) {
+        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    }
 }
 
 uint64_t required_fee_for_size_u64(size_t serialized_size) noexcept {
@@ -1125,10 +1006,13 @@ geo_status_t geo_tx_deserialize(
 ) {
     try {
         clear_error();
-        if (raw_tx == nullptr || tx_out == nullptr) {
-            return set_error(GEO_ERR_INVALID_ARG, "raw_tx/tx_out is null");
+        if (tx_out == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx_out is null");
         }
         *tx_out = nullptr;
+        if (raw_tx == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "raw_tx is null");
+        }
         if (raw_tx_len > geocoin::consensus::params::MAX_TX_SIZE) {
             return set_error(GEO_ERR_INVALID_ARG, "raw_tx exceeds maximum allowed transaction size");
         }
@@ -1152,44 +1036,30 @@ geo_status_t geo_tx_serialize(
     size_t out_raw_tx_len,
     size_t* out_written
 ) {
-    try {
-        clear_error();
-        if (tx == nullptr || out_written == nullptr) {
-            return set_error(GEO_ERR_INVALID_ARG, "tx/out_written is null");
-        }
-
-        geocoin::bytes raw = tx->tx.serialize();
-        *out_written = raw.size();
-
-        if (out_raw_tx == nullptr || out_raw_tx_len < raw.size()) {
-            return set_error(GEO_ERR_BUFFER_TOO_SMALL, "out_raw_tx buffer too small");
-        }
-
-        std::memcpy(out_raw_tx, raw.data(), raw.size());
-        return GEO_OK;
-    } catch (const std::exception& e) {
-        return set_error(GEO_ERR_INTERNAL, e.what());
-    } catch (...) {
-        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    clear_error();
+    if (tx == nullptr || out_written == nullptr) {
+        return set_error(GEO_ERR_INVALID_ARG, "tx/out_written is null");
     }
+    *out_written = 0;
+    geocoin::bytes raw;
+    const auto status = serialize_checked(tx, raw);
+    if (status != GEO_OK) return status;
+    return write_bytes(raw.data(), raw.size(), out_raw_tx, out_raw_tx_len, out_written,
+                       "out_raw_tx buffer too small");
 }
 
 geo_status_t geo_tx_serialized_size(
     const geo_tx_t* tx,
     size_t* size_out
 ) {
-    try {
-        clear_error();
-        if (tx == nullptr || size_out == nullptr) {
-            return set_error(GEO_ERR_INVALID_ARG, "tx/size_out is null");
-        }
-        *size_out = tx->tx.serialize().size();
-        return GEO_OK;
-    } catch (const std::exception& e) {
-        return set_error(GEO_ERR_INTERNAL, e.what());
-    } catch (...) {
-        return set_error(GEO_ERR_INTERNAL, "unknown error");
+    clear_error();
+    if (tx == nullptr || size_out == nullptr) {
+        return set_error(GEO_ERR_INVALID_ARG, "tx/size_out is null");
     }
+    geocoin::bytes raw;
+    const auto status = serialize_checked(tx, raw);
+    *size_out = status == GEO_OK ? raw.size() : 0;
+    return status;
 }
 
 geo_status_t geo_tx_set_header(
@@ -2022,10 +1892,13 @@ geo_status_t geo_nft_tx_new_transfer(
 ) {
     try {
         clear_error();
-        if (nft_id32 == nullptr || from_address == nullptr || to_address == nullptr || tx_out == nullptr) {
-            return set_error(GEO_ERR_INVALID_ARG, "null pointer argument");
+        if (tx_out == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx_out is null");
         }
         *tx_out = nullptr;
+        if (nft_id32 == nullptr || from_address == nullptr || to_address == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "null pointer argument");
+        }
         if (fee_angles < 0 || fee_angles > kMaxCoinSupplyAngles) {
             return set_error(GEO_ERR_INVALID_ARG, "fee_angles out of range");
         }
@@ -2069,10 +1942,13 @@ geo_status_t geo_nft_tx_new_burn(
 ) {
     try {
         clear_error();
-        if (nft_id32 == nullptr || owner_address == nullptr || tx_out == nullptr) {
-            return set_error(GEO_ERR_INVALID_ARG, "null pointer argument");
+        if (tx_out == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "tx_out is null");
         }
         *tx_out = nullptr;
+        if (nft_id32 == nullptr || owner_address == nullptr) {
+            return set_error(GEO_ERR_INVALID_ARG, "null pointer argument");
+        }
         if (fee_angles < 0 || fee_angles > kMaxCoinSupplyAngles) {
             return set_error(GEO_ERR_INVALID_ARG, "fee_angles out of range");
         }
@@ -2360,12 +2236,16 @@ geo_status_t geo_geometry_analyze_json(
 
         auto write_issue = [&](const nlohmann::json& issue_json) {
             if (error_json_out != nullptr && error_json_out_len > 0) {
-                const std::string dumped = issue_json.dump(
+                std::string dumped = issue_json.dump(
                     -1, ' ', false, nlohmann::json::error_handler_t::replace
                 );
-                const size_t n = std::min(dumped.size(), error_json_out_len - 1u);
-                std::memcpy(error_json_out, dumped.data(), n);
-                error_json_out[n] = '\0';
+                if (dumped.size() >= error_json_out_len) {
+                    dumped = nlohmann::json{{"code", issue_json.at("code")}}.dump();
+                }
+                if (dumped.size() >= error_json_out_len) dumped = "{}";
+                if (dumped.size() < error_json_out_len) {
+                    std::memcpy(error_json_out, dumped.c_str(), dumped.size() + 1);
+                }
             }
         };
 
@@ -2381,14 +2261,10 @@ geo_status_t geo_geometry_analyze_json(
         } catch (const geocoin::nft::coordinates::GeometryError& ge) {
             write_issue(geocoin::nft::coordinates::geometry_issue_to_json(ge.issue));
             return GEO_OK;
+        } catch (const std::bad_alloc&) {
+            throw;
         } catch (const std::exception& pe) {
             write_issue({{"code", "invalid_json"}, {"message", pe.what()}});
-            return GEO_OK;
-        }
-
-        const auto validation = geocoin::nft::coordinates::validate_geometry(geom);
-        if (!validation) {
-            write_issue(geocoin::nft::coordinates::geometry_issue_to_json(*validation.issue));
             return GEO_OK;
         }
 
@@ -2435,25 +2311,17 @@ geo_status_t geo_geometry_convert_json(
         const nlohmann::json parsed = nlohmann::json::parse(raw);
         nlohmann::json converted;
         if (to_geojson != 0) {
-            const auto geom = parse_geometry_auto(parsed, tolerance_m);
-            const auto validation = geocoin::nft::coordinates::validate_geometry(geom);
-            if (!validation) {
-                return set_error(GEO_ERR_INVALID_ARG, validation.issue->message.c_str());
-            }
-            converted = native_to_geojson_simple(geom);
+            converted = geocoin::nft::coordinates::geometry_to_geojson(
+                parse_geometry_auto(parsed, tolerance_m), tolerance_m);
         } else {
-            const auto geom = geojson_to_native_simple(parsed);
-            const auto validation = geocoin::nft::coordinates::validate_geometry(geom);
-            if (!validation) {
-                return set_error(GEO_ERR_INVALID_ARG, validation.issue->message.c_str());
-            }
-            converted = geocoin::nft::coordinates::geometry_to_json(geom);
+            converted = geocoin::nft::coordinates::geometry_to_json(
+                geocoin::nft::coordinates::geometry_from_geojson(parsed, tolerance_m));
         }
         return write_cstr_with_size(
             converted.dump(), json_out, json_out_len, json_written, "json_out buffer too small"
         );
-    } catch (const geocoin::nft::coordinates::GeometryError& ge) {
-        return set_error(GEO_ERR_INVALID_ARG, ge.what());
+    } catch (const std::bad_alloc& e) {
+        return set_error(GEO_ERR_INTERNAL, e.what());
     } catch (const std::exception& e) {
         return set_error(GEO_ERR_INVALID_ARG, e.what());
     } catch (...) {

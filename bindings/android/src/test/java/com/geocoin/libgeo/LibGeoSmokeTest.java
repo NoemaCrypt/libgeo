@@ -67,6 +67,7 @@ public final class LibGeoSmokeTest {
         check(LibGeo.verifyAddress(addr0), "verifyAddress(addr0)");
         check(LibGeo.verifyAddress(addr1), "verifyAddress(addr1)");
         check(!LibGeo.verifyAddress("GEO_INVALID"), "reject invalid address");
+        check(!LibGeo.verifyAddress(addr0 + "\0suffix"), "reject embedded NUL in address");
 
         LibGeo.secureZero(rngKey1);
         for (byte b : rngKey1) {
@@ -197,6 +198,28 @@ public final class LibGeoSmokeTest {
             sha.update("c".getBytes(StandardCharsets.UTF_8));
             byte[] streamDigest = sha.digest();
             check(Arrays.equals(streamDigest, abcHash), "streaming Sha256 matches one-shot");
+
+            byte[] photo = new byte[2 * 16384 + 19];
+            for (int i = 0; i < photo.length; i++) photo[i] = (byte) (17 * i + 1);
+            sha.update(photo, 5, photo.length - 8);
+            sha.update(photo, photo.length, 0);
+            check(Arrays.equals(sha.digest(), LibGeo.sha256(Arrays.copyOfRange(photo, 5, photo.length - 3))),
+                "streaming SHA-256 handles offsets, multiple chunks and a partial last chunk");
+            boolean badOffset = false;
+            try {
+                sha.update(photo, photo.length + 1, 0);
+            } catch (IllegalArgumentException expected) {
+                badOffset = true;
+            }
+            check(badOffset, "check offset even for empty slices");
+            sha.close();
+            boolean closed = false;
+            try {
+                sha.update(new byte[0]);
+            } catch (IllegalStateException expected) {
+                closed = true;
+            }
+            check(closed, "check closed context even for empty updates");
         }
 
         // 12. LIBGEO_1.2: prefixed message signing vs raw NFT payload signing
@@ -240,6 +263,14 @@ public final class LibGeoSmokeTest {
         check(geoJson != null && geoJson.contains("\"Polygon\""), "geometryConvertJson -> GeoJSON");
         LibGeo.GeometryAnalysis ga2 = LibGeo.geometryAnalyzeJson(geoJson);
         check(ga2 != null && ga2.valid && ga2.areaSqM > 9000.0, "geometryAnalyzeJson GeoJSON roundtrip");
+        String feature = "{\"type\":\"Feature\",\"properties\":{\"label\":\"Участок \uD83C\uDF33\"},\"geometry\":"
+            + geoJson + "}";
+        LibGeo.GeometryAnalysis ga3 = LibGeo.geometryAnalyzeJson(feature);
+        check(ga3 != null && ga3.valid && ga3.areaSqM == ga2.areaSqM, "GeoJSON with supplementary Unicode");
+        check(LibGeo.geometryConvertJson(geoJson, false, 1.0).equals(
+            LibGeo.geometryConvertJson(feature, false, 1.0)), "UTF-8 Feature import matches its geometry");
+        check(LibGeo.geometryConvertJson(geoJson + "\0suffix", false, 1.0) == null,
+            "reject embedded NUL before calling the C API");
 
         System.out.println("LibGeoSmokeTest: all JNI tests passed!");
     }

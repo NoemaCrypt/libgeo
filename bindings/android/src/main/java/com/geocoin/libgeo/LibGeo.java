@@ -105,8 +105,7 @@ public final class LibGeo {
         }
 
         public synchronized void update(byte[] data) {
-            if (data == null || data.length == 0) return;
-            update(data, 0, data.length);
+            update(data, 0, data == null ? 0 : data.length);
         }
 
         public synchronized void update(byte[] data, int offset, int length) {

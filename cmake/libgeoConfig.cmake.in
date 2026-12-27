@@ -6,4 +6,16 @@ if(@LIBGEO_BUILD_SHARED@)
     include("${CMAKE_CURRENT_LIST_DIR}/libgeoTargets.cmake")
 endif()
 
+# Do not impose build-time OpenSSL or thread dependencies on shared consumers.
+if(@LIBGEO_BUILD_STATIC@ AND (NOT @LIBGEO_BUILD_SHARED@ OR "static" IN_LIST libgeo_FIND_COMPONENTS))
+    find_dependency(OpenSSL)
+    find_dependency(Threads)
+    include("${CMAKE_CURRENT_LIST_DIR}/libgeoStaticTargets.cmake")
+    set(libgeo_static_FOUND TRUE)
+    if(NOT TARGET libgeo::geo)
+        add_library(libgeo::geo INTERFACE IMPORTED)
+        set_property(TARGET libgeo::geo PROPERTY INTERFACE_LINK_LIBRARIES libgeo::geo_static)
+    endif()
+endif()
+
 check_required_components(libgeo)

@@ -1,4 +1,5 @@
 -keep class com.geocoin.libgeo.LibGeo { *; }
+-keep class com.geocoin.libgeo.LibGeo$GeometryAnalysis { *; }
 -keep class com.geocoin.libgeo.GeoTransaction { *; }
 -keep class com.geocoin.libgeo.GeoTransaction$Header { *; }
 -keep class com.geocoin.libgeo.GeoTransaction$Input { *; }

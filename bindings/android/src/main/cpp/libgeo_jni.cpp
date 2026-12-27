@@ -1,5 +1,6 @@
 #include <jni.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -72,52 +73,66 @@ private:
     T ref_;
 };
 
-class ScopedUtfChars {
-public:
-    ScopedUtfChars(JNIEnv* env, jstring str) noexcept : env_(env), str_(str) {
-        if (env_ != nullptr && str_ != nullptr) {
-            chars_ = env_->GetStringUTFChars(str_, nullptr);
+// GeoCoin addresses are ASCII. Read the actual UTF-16 code units, since
+// GetStringUTFChars encodes U+0000 as two nonzero bytes in modified UTF-8.
+bool read_address(JNIEnv* env, jstring value, std::string& out) {
+    if (env == nullptr || value == nullptr) {
+        set_jni_error("address is null");
+        return false;
+    }
+    const jsize length = env->GetStringLength(value);
+    if (env->ExceptionCheck()) return false;
+    if (length > LIBGEO_ADDRESS_MAX_LEN) {
+        set_jni_error("address exceeds maximum length");
+        return false;
+    }
+    jchar chars[LIBGEO_ADDRESS_MAX_LEN];
+    env->GetStringRegion(value, 0, length, chars);
+    if (env->ExceptionCheck()) return false;
+    out.resize(static_cast<size_t>(length));
+    for (jsize i = 0; i < length; ++i) {
+        if (chars[i] == 0 || chars[i] > 0x7f) {
+            set_jni_error("address contains invalid character");
+            return false;
         }
-    }
-    ~ScopedUtfChars() noexcept {
-        if (env_ != nullptr && str_ != nullptr && chars_ != nullptr) {
-            env_->ReleaseStringUTFChars(str_, chars_);
-        }
-    }
-    ScopedUtfChars(const ScopedUtfChars&) = delete;
-    ScopedUtfChars& operator=(const ScopedUtfChars&) = delete;
-
-    const char* c_str() const noexcept { return chars_; }
-    explicit operator bool() const noexcept { return chars_ != nullptr; }
-
-private:
-    JNIEnv* env_;
-    jstring str_;
-    const char* chars_ = nullptr;
-};
-
-bool check_jstring_utf_length(JNIEnv* env, jstring s, size_t max_len) noexcept {
-    if (env == nullptr || s == nullptr) {
-        set_jni_error("string argument is null");
-        return false;
-    }
-    const jsize utf_len = env->GetStringUTFLength(s);
-    if (env->ExceptionCheck()) {
-        set_jni_error("JNI exception in GetStringUTFLength");
-        return false;
-    }
-    if (utf_len < 0 || static_cast<size_t>(utf_len) > max_len) {
-        set_jni_error("string exceeds maximum allowed length");
-        return false;
+        out[i] = static_cast<char>(chars[i]);
     }
     return true;
 }
 
-bool has_no_embedded_nul(const ScopedUtfChars& chars, jsize expected_mutf8_len) noexcept {
-    if (!chars) {
+// The C API and JSON use standard UTF-8, unlike JNI's modified UTF-8.
+// Ask the JVM to encode supplementary characters as a single code point.
+bool read_geometry_json(JNIEnv* env, jstring value, std::string& out) {
+    constexpr jsize max_bytes = LIBGEO_MAX_GEOMETRY_JSON_BYTES;
+    const jsize units = env->GetStringLength(value);
+    if (env->ExceptionCheck()) return false;
+    if (units > max_bytes) {
+        set_jni_error("geometry JSON exceeds maximum length");
         return false;
     }
-    return expected_mutf8_len >= 0 && std::strlen(chars.c_str()) == static_cast<size_t>(expected_mutf8_len);
+    ScopedLocalRef<jclass> cls(env, env->GetObjectClass(value));
+    if (!cls) return false;
+    jmethodID get_bytes = env->GetMethodID(cls.get(), "getBytes", "(Ljava/lang/String;)[B");
+    if (!get_bytes) return false;
+    ScopedLocalRef<jstring> utf8(env, env->NewStringUTF("UTF-8"));
+    if (!utf8) return false;
+    ScopedLocalRef<jbyteArray> bytes(env, static_cast<jbyteArray>(
+        env->CallObjectMethod(value, get_bytes, utf8.get())));
+    if (env->ExceptionCheck() || !bytes) return false;
+    const jsize length = env->GetArrayLength(bytes.get());
+    if (env->ExceptionCheck()) return false;
+    if (length > max_bytes) {
+        set_jni_error("geometry JSON exceeds maximum length");
+        return false;
+    }
+    out.resize(static_cast<size_t>(length));
+    env->GetByteArrayRegion(bytes.get(), 0, length, reinterpret_cast<jbyte*>(out.data()));
+    if (env->ExceptionCheck()) return false;
+    if (out.find('\0') != std::string::npos) {
+        set_jni_error("geometry JSON contains a NUL character");
+        return false;
+    }
+    return true;
 }
 
 bool jbytearray_to_vec_bounded(
@@ -196,6 +211,20 @@ jbyteArray vec_to_jbytearray(JNIEnv* env, const uint8_t* data, size_t len) {
 jstring new_string_or_null(JNIEnv* env, const char* s) {
     if (env == nullptr || s == nullptr) {
         return nullptr;
+    }
+    // Use the fast JNI path for ASCII addresses and version strings.
+    for (const char* p = s; *p != '\0'; ++p) {
+        if (static_cast<unsigned char>(*p) < 0x80) continue;
+        ScopedLocalRef<jclass> cls(env, env->FindClass("java/lang/String"));
+        if (!cls) return nullptr;
+        jmethodID ctor = env->GetMethodID(cls.get(), "<init>", "([BLjava/lang/String;)V");
+        if (!ctor) return nullptr;
+        ScopedLocalRef<jstring> utf8(env, env->NewStringUTF("UTF-8"));
+        if (!utf8) return nullptr;
+        ScopedLocalRef<jbyteArray> bytes(env, vec_to_jbytearray(
+            env, reinterpret_cast<const uint8_t*>(s), std::strlen(s)));
+        if (!bytes) return nullptr;
+        return static_cast<jstring>(env->NewObject(cls.get(), ctor, bytes.get(), utf8.get()));
     }
     jstring out = env->NewStringUTF(s);
     if (env->ExceptionCheck() || out == nullptr) {
@@ -378,8 +407,9 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_com_geocoin_libgeo_LibGeo_nativeEstimateMinFeeForSize(JNIEnv*, jclass, jlong serialized_size) {
     try {
         clear_jni_error();
-        if (serialized_size < 0) {
-            set_jni_error("serialized_size must be non-negative");
+        if (serialized_size < 0 ||
+            static_cast<uint64_t>(serialized_size) > (std::numeric_limits<size_t>::max)()) {
+            set_jni_error("serialized_size is outside the platform size_t range");
             return -1;
         }
         int64_t fee = 0;
@@ -434,29 +464,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_geocoin_libgeo_LibGeo_nativeVerifyAddress(JNIEnv* env, jclass, jstring address) {
     try {
         clear_jni_error();
-        if (env == nullptr || address == nullptr) {
-            set_jni_error("address is null");
-            return JNI_FALSE;
-        }
-        if (!check_jstring_utf_length(env, address, LIBGEO_ADDRESS_MAX_LEN)) {
-            return JNI_FALSE;
-        }
-        const jsize utf_len = env->GetStringUTFLength(address);
-        if (env->ExceptionCheck()) {
-            set_jni_error("JNI exception in GetStringUTFLength");
-            return JNI_FALSE;
-        }
-
-        ScopedUtfChars addr_chars(env, address);
-        if (env->ExceptionCheck() || !addr_chars) {
-            set_jni_error("failed to read address string");
-            return JNI_FALSE;
-        }
-        if (!has_no_embedded_nul(addr_chars, utf_len)) {
-            return JNI_FALSE;
-        }
-
-        clear_jni_error();
+        std::string addr_chars;
+        if (!read_address(env, address, addr_chars)) return JNI_FALSE;
         int is_valid = 0;
         const geo_status_t st = geo_verify_address(addr_chars.c_str(), &is_valid);
         return (st == GEO_OK && is_valid != 0) ? JNI_TRUE : JNI_FALSE;
@@ -654,28 +663,7 @@ Java_com_geocoin_libgeo_LibGeo_nativeMultisigCreate(
                 set_jni_error("JNI exception in GetObjectArrayElement");
                 return nullptr;
             }
-            if (!s) {
-                set_jni_error("participant address is null");
-                return nullptr;
-            }
-            if (!check_jstring_utf_length(env, s.get(), LIBGEO_ADDRESS_MAX_LEN)) {
-                return nullptr;
-            }
-            const jsize s_utf_len = env->GetStringUTFLength(s.get());
-            if (env->ExceptionCheck()) {
-                set_jni_error("JNI exception in GetStringUTFLength");
-                return nullptr;
-            }
-            ScopedUtfChars chars(env, s.get());
-            if (env->ExceptionCheck() || !chars) {
-                set_jni_error("failed to read participant address string");
-                return nullptr;
-            }
-            if (!has_no_embedded_nul(chars, s_utf_len)) {
-                set_jni_error("participant address contains invalid character");
-                return nullptr;
-            }
-            storage.emplace_back(chars.c_str());
+            if (!read_address(env, s.get(), storage.emplace_back())) return nullptr;
         }
 
         for (const auto& it : storage) {
@@ -706,29 +694,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_geocoin_libgeo_LibGeo_nativeMultisigVerify(JNIEnv* env, jclass, jstring multisig_address) {
     try {
         clear_jni_error();
-        if (env == nullptr || multisig_address == nullptr) {
-            set_jni_error("multisig_address is null");
-            return JNI_FALSE;
-        }
-        if (!check_jstring_utf_length(env, multisig_address, LIBGEO_ADDRESS_MAX_LEN)) {
-            return JNI_FALSE;
-        }
-        const jsize ms_utf_len = env->GetStringUTFLength(multisig_address);
-        if (env->ExceptionCheck()) {
-            set_jni_error("JNI exception in GetStringUTFLength");
-            return JNI_FALSE;
-        }
-
-        ScopedUtfChars chars(env, multisig_address);
-        if (env->ExceptionCheck() || !chars) {
-            set_jni_error("failed to read multisig address string");
-            return JNI_FALSE;
-        }
-        if (!has_no_embedded_nul(chars, ms_utf_len)) {
-            return JNI_FALSE;
-        }
-
-        clear_jni_error();
+        std::string chars;
+        if (!read_address(env, multisig_address, chars)) return JNI_FALSE;
         int is_valid = 0;
         const geo_status_t st = geo_multisig_verify(chars.c_str(), &is_valid);
         return (st == GEO_OK && is_valid != 0) ? JNI_TRUE : JNI_FALSE;
@@ -1285,23 +1252,8 @@ Java_com_geocoin_libgeo_GeoTransaction_nativeAddOutput(
 ) {
     try {
         clear_jni_error();
-        if (!check_jstring_utf_length(env, address, LIBGEO_ADDRESS_MAX_LEN)) {
-            return JNI_FALSE;
-        }
-        const jsize addr_utf_len = env->GetStringUTFLength(address);
-        if (env->ExceptionCheck()) {
-            set_jni_error("JNI exception in GetStringUTFLength");
-            return JNI_FALSE;
-        }
-        ScopedUtfChars addr(env, address);
-        if (env->ExceptionCheck() || !addr) {
-            set_jni_error("failed to read address");
-            return JNI_FALSE;
-        }
-        if (!has_no_embedded_nul(addr, addr_utf_len)) {
-            set_jni_error("address contains invalid character");
-            return JNI_FALSE;
-        }
+        std::string addr;
+        if (!read_address(env, address, addr)) return JNI_FALSE;
         const geo_status_t st = geo_tx_add_output(to_tx(handle), static_cast<int64_t>(value), addr.c_str());
         return (st == GEO_OK) ? JNI_TRUE : JNI_FALSE;
     } catch (...) {
@@ -1509,8 +1461,6 @@ jlong from_sha(geo_sha256_ctx_t* ctx) noexcept {
     return static_cast<jlong>(reinterpret_cast<uintptr_t>(ctx));
 }
 
-constexpr size_t kMaxGeometryJsonLen = 256u * 1024u;
-
 }  // namespace
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -1536,9 +1486,6 @@ Java_com_geocoin_libgeo_LibGeo_nativeSha256Update(JNIEnv* env, jclass, jlong han
             set_jni_error("invalid sha256 update argument");
             return JNI_FALSE;
         }
-        if (length == 0) {
-            return JNI_TRUE;
-        }
         if (env == nullptr || data == nullptr) {
             set_jni_error("data is null");
             return JNI_FALSE;
@@ -1551,6 +1498,9 @@ Java_com_geocoin_libgeo_LibGeo_nativeSha256Update(JNIEnv* env, jclass, jlong han
         if (offset > total || length > total - offset) {
             set_jni_error("offset/length out of bounds");
             return JNI_FALSE;
+        }
+        if (length == 0) {
+            return geo_sha256_update(to_sha(handle), nullptr, 0) == GEO_OK ? JNI_TRUE : JNI_FALSE;
         }
         // Stream in fixed 16 KiB stack chunks to avoid unbounded heap duplication.
         uint8_t chunk_buf[16384];
@@ -1574,7 +1524,7 @@ Java_com_geocoin_libgeo_LibGeo_nativeSha256Update(JNIEnv* env, jclass, jlong han
             pos += chunk;
             remaining -= chunk;
         }
-        geo_secure_zero(chunk_buf, sizeof(chunk_buf));
+        geo_secure_zero(chunk_buf, std::min<size_t>(length, sizeof(chunk_buf)));
         return ok ? JNI_TRUE : JNI_FALSE;
     } catch (...) {
         set_jni_error("internal native exception");
@@ -1782,14 +1732,8 @@ Java_com_geocoin_libgeo_LibGeo_nativeGeometryAnalyzeJson(JNIEnv* env, jclass, js
             set_jni_error("geometry_json is null");
             return nullptr;
         }
-        if (!check_jstring_utf_length(env, geometry_json, kMaxGeometryJsonLen)) {
-            return nullptr;
-        }
-        ScopedUtfChars json_utf(env, geometry_json);
-        if (!json_utf) {
-            set_jni_error("failed to read geometry_json");
-            return nullptr;
-        }
+        std::string json_utf;
+        if (!read_geometry_json(env, geometry_json, json_utf)) return nullptr;
         int is_valid = 0;
         double area = 0.0;
         double perim = 0.0;
@@ -1833,14 +1777,8 @@ Java_com_geocoin_libgeo_LibGeo_nativeGeometryConvertJson(JNIEnv* env, jclass, js
             set_jni_error("input_json is null");
             return nullptr;
         }
-        if (!check_jstring_utf_length(env, input_json, kMaxGeometryJsonLen)) {
-            return nullptr;
-        }
-        ScopedUtfChars json_utf(env, input_json);
-        if (!json_utf) {
-            set_jni_error("failed to read input_json");
-            return nullptr;
-        }
+        std::string json_utf;
+        if (!read_geometry_json(env, input_json, json_utf)) return nullptr;
         size_t needed = 0;
         const geo_status_t probe = geo_geometry_convert_json(
             json_utf.c_str(), to_geojson == JNI_TRUE ? 1 : 0, tolerance_m, nullptr, 0, &needed
@@ -1875,31 +1813,8 @@ Java_com_geocoin_libgeo_GeoTransaction_nativeNewNftTransfer(
         if (!jbytearray_to_vec_bounded(env, nft_id32, kDigestLen, kDigestLen, id, "nft_id32")) {
             return 0;
         }
-        if (!check_jstring_utf_length(env, from_addr, LIBGEO_ADDRESS_MAX_LEN) ||
-            !check_jstring_utf_length(env, to_addr, LIBGEO_ADDRESS_MAX_LEN)) {
-            return 0;
-        }
-        const jsize from_utf_len = env->GetStringUTFLength(from_addr);
-        if (env->ExceptionCheck()) {
-            set_jni_error("JNI exception in GetStringUTFLength");
-            return 0;
-        }
-        const jsize to_utf_len = env->GetStringUTFLength(to_addr);
-        if (env->ExceptionCheck()) {
-            set_jni_error("JNI exception in GetStringUTFLength");
-            return 0;
-        }
-        ScopedUtfChars from_utf(env, from_addr);
-        ScopedUtfChars to_utf(env, to_addr);
-        if (!from_utf || !to_utf) {
-            set_jni_error("failed to read address string");
-            return 0;
-        }
-        if (!has_no_embedded_nul(from_utf, from_utf_len) ||
-            !has_no_embedded_nul(to_utf, to_utf_len)) {
-            set_jni_error("address contains invalid character");
-            return 0;
-        }
+        std::string from_utf, to_utf;
+        if (!read_address(env, from_addr, from_utf) || !read_address(env, to_addr, to_utf)) return 0;
         geo_tx_t* tx = nullptr;
         if (geo_nft_tx_new_transfer(id.data(), from_utf.c_str(), to_utf.c_str(), fee_angles, static_cast<uint64_t>(timestamp), &tx) != GEO_OK) {
             return 0;
@@ -1925,23 +1840,8 @@ Java_com_geocoin_libgeo_GeoTransaction_nativeNewNftBurn(
         if (!jbytearray_to_vec_bounded(env, nft_id32, kDigestLen, kDigestLen, id, "nft_id32")) {
             return 0;
         }
-        if (!check_jstring_utf_length(env, owner_addr, LIBGEO_ADDRESS_MAX_LEN)) {
-            return 0;
-        }
-        const jsize owner_utf_len = env->GetStringUTFLength(owner_addr);
-        if (env->ExceptionCheck()) {
-            set_jni_error("JNI exception in GetStringUTFLength");
-            return 0;
-        }
-        ScopedUtfChars owner_utf(env, owner_addr);
-        if (!owner_utf) {
-            set_jni_error("failed to read owner string");
-            return 0;
-        }
-        if (!has_no_embedded_nul(owner_utf, owner_utf_len)) {
-            set_jni_error("owner address contains invalid character");
-            return 0;
-        }
+        std::string owner_utf;
+        if (!read_address(env, owner_addr, owner_utf)) return 0;
         geo_tx_t* tx = nullptr;
         if (geo_nft_tx_new_burn(id.data(), owner_utf.c_str(), fee_angles, static_cast<uint64_t>(timestamp), &tx) != GEO_OK) {
             return 0;

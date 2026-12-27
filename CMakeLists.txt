@@ -25,6 +25,9 @@ option(LIBGEO_BUILD_STATIC "Build static libgeo" OFF)
 option(LIBGEO_BUILD_TESTS "Build libgeo unit tests" OFF)
 option(LIBGEO_BUILD_FUZZERS "Build libFuzzer targets (requires Clang)" OFF)
 option(LIBGEO_HARDEN_BUILD "Enable compiler and linker hardening flags for libgeo" ON)
+if(NOT LIBGEO_BUILD_SHARED AND NOT LIBGEO_BUILD_STATIC)
+    message(FATAL_ERROR "Enable LIBGEO_BUILD_SHARED or LIBGEO_BUILD_STATIC")
+endif()
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -195,7 +198,9 @@ target_link_libraries(geocoin_crypto
         common
         ${GEOCOIN_OPTIONAL_MATH_LIBS}
 )
+set(LIBGEO_OQS_OBJECTS falcon_512_clean common)
 if(TARGET falcon_512_avx2)
+    list(APPEND LIBGEO_OQS_OBJECTS falcon_512_avx2)
     target_link_libraries(geocoin_crypto PUBLIC falcon_512_avx2)
     target_compile_definitions(geocoin_crypto PRIVATE GEOCOIN_FALCON512_AVX2=1)
 endif()
@@ -210,10 +215,12 @@ foreach(_oqs_obj
         sha3_avx512vl_low)
     if(TARGET ${_oqs_obj})
         target_sources(geocoin_crypto PRIVATE $<TARGET_OBJECTS:${_oqs_obj}>)
+        list(APPEND LIBGEO_OQS_OBJECTS ${_oqs_obj})
     endif()
 endforeach()
 
 add_library(geocoin_core STATIC
+    src/geojson_codec.cpp
     ${GEOCOIN_VENDOR_DIR}/src/geocoin/core/transaction.cpp
     ${GEOCOIN_VENDOR_DIR}/src/geocoin/core/transaction_ser.cpp
     ${GEOCOIN_VENDOR_DIR}/src/geocoin/core/transaction_fields.cpp
@@ -325,7 +332,21 @@ if(LIBGEO_BUILD_STATIC)
             ${GEOCOIN_VENDOR_DIR}/include
             ${GEOCOIN_VENDOR_DIR}/src
     )
-    target_link_libraries(geo_static PRIVATE geocoin_core geocoin_crypto geocoin_multisig OpenSSL::Crypto)
+    # A static archive does not include the archives it links against. Use the
+    # compiled objects directly so the installed .a also works outside this build.
+    foreach(_target geocoin_core geocoin_cpu geocoin_crypto geocoin_multisig
+                    geocoin_geographiclib ${LIBGEO_OQS_OBJECTS})
+        target_sources(geo_static PRIVATE $<TARGET_OBJECTS:${_target}>)
+    endforeach()
+    target_link_libraries(geo_static PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${GEOCOIN_OPTIONAL_MATH_LIBS})
+    # Consumers may enable only C and use a C linker driver.
+    foreach(_runtime stdc++ c++ c++_shared c++_static)
+        if(_runtime IN_LIST CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+            target_link_libraries(geo_static PRIVATE ${_runtime})
+            set(LIBGEO_PC_CXX_RUNTIME "-l${_runtime}")
+            break()
+        endif()
+    endforeach()
     set_target_properties(geo_static PROPERTIES
         C_VISIBILITY_PRESET hidden
         CXX_VISIBILITY_PRESET hidden
@@ -340,28 +361,26 @@ endif()
 
 if(LIBGEO_BUILD_TESTS)
     enable_testing()
-    add_executable(test_libgeo tests/test_libgeo.cpp)
+    foreach(_test test_libgeo test_vectors test_geometry test_geocoin)
+        add_executable(${_test} tests/${_test}.cpp)
+        if(TARGET geo)
+            target_link_libraries(${_test} PRIVATE geo)
+        else()
+            target_link_libraries(${_test} PRIVATE geo_static)
+        endif()
+        add_test(NAME ${_test} COMMAND ${_test})
+    endforeach()
     target_include_directories(test_libgeo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    if(TARGET geo)
-        target_link_libraries(test_libgeo PRIVATE geo)
-    elseif(TARGET geo_static)
-        target_link_libraries(test_libgeo PRIVATE geo_static)
-    else()
-        message(FATAL_ERROR "LIBGEO_BUILD_TESTS requires LIBGEO_BUILD_SHARED or LIBGEO_BUILD_STATIC")
-    endif()
-    add_test(NAME test_libgeo COMMAND test_libgeo)
-
-    add_executable(test_vectors tests/test_vectors.cpp)
     target_include_directories(test_vectors PRIVATE ${GEOCOIN_VENDOR_DIR}/include)
+    target_include_directories(test_geometry PRIVATE ${GEOCOIN_VENDOR_DIR}/include)
+    target_include_directories(test_geocoin PRIVATE ${GEOCOIN_VENDOR_DIR}/include)
+    if(TARGET geo)
+        # The C++ codec builds the fixtures, while the shared SDK exposes only C.
+        target_link_libraries(test_geocoin PRIVATE geocoin_core)
+    endif()
     target_compile_definitions(test_vectors PRIVATE
         LIBGEO_VECTORS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/libgeo_vectors.json"
     )
-    if(TARGET geo)
-        target_link_libraries(test_vectors PRIVATE geo)
-    else()
-        target_link_libraries(test_vectors PRIVATE geo_static)
-    endif()
-    add_test(NAME test_vectors COMMAND test_vectors)
 endif()
 
 if(LIBGEO_BUILD_FUZZERS)
@@ -400,7 +419,12 @@ endif()
 
 if(TARGET geo_static)
     install(TARGETS geo_static
+        EXPORT libgeoStaticTargets
         ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    )
+    install(EXPORT libgeoStaticTargets
+        NAMESPACE libgeo::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/libgeo"
     )
 endif()
 
@@ -437,6 +461,25 @@ if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
     set(LIBGEO_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
 else()
     set(LIBGEO_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+endif()
+
+set(LIBGEO_PC_LIBRARY geo)
+set(LIBGEO_PC_CFLAGS "")
+set(LIBGEO_PC_PRIVATE "")
+if(TARGET geo_static)
+    set(LIBGEO_PC_PRIVATE "Libs.private: -lssl -lcrypto")
+    if(LIBGEO_PC_CXX_RUNTIME)
+        string(APPEND LIBGEO_PC_PRIVATE " ${LIBGEO_PC_CXX_RUNTIME}")
+    endif()
+    if(UNIX)
+        string(APPEND LIBGEO_PC_PRIVATE " -lm -pthread")
+    endif()
+    if(NOT TARGET geo)
+        set(LIBGEO_PC_CFLAGS " -DLIBGEO_STATIC")
+        if(WIN32)
+            set(LIBGEO_PC_LIBRARY geo_static)
+        endif()
+    endif()
 endif()
 
 configure_file(

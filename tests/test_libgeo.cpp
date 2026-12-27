@@ -1003,6 +1003,35 @@ void test_libgeo_1_2_geometry() {
     EXPECT_TRUE(err[0] == '{');
 }
 
+void test_transaction_limits_and_outputs() {
+    TxGuard tx;
+    EXPECT_EQ(geo_tx_new(&tx.tx), GEO_OK);
+    EXPECT_EQ(geo_tx_set_header(tx.tx, 2, LIBGEO_TX_TYPE_STANDARD, 1700000000ULL, 0), GEO_OK);
+    const auto prev = make_seed(75);
+
+    // A size probe must not advertise bytes the same SDK refuses to deserialize.
+    for (uint32_t i = 0; i < 950; ++i) {
+        EXPECT_EQ(geo_tx_add_input(tx.tx, prev.data(), i, 0xFFFFFFFFu), GEO_OK);
+    }
+    size_t size = 123;
+    EXPECT_EQ(geo_tx_serialized_size(tx.tx, &size), GEO_ERR_INVALID_ARG);
+    EXPECT_EQ(size, 0u);
+    size = 123;
+    EXPECT_EQ(geo_tx_serialize(tx.tx, nullptr, 0, &size), GEO_ERR_INVALID_ARG);
+    EXPECT_EQ(size, 0u);
+
+    // Use a separate owner to detect stale output values on early returns.
+    geo_tx_t* out = tx.tx;
+    EXPECT_EQ(geo_tx_deserialize(nullptr, 0, &out), GEO_ERR_INVALID_ARG);
+    EXPECT_TRUE(out == nullptr);
+    out = tx.tx;
+    EXPECT_EQ(geo_nft_tx_new_transfer(prev.data(), nullptr, "to", 500, 1, &out), GEO_ERR_INVALID_ARG);
+    EXPECT_TRUE(out == nullptr);
+    out = tx.tx;
+    EXPECT_EQ(geo_nft_tx_new_burn(prev.data(), nullptr, 500, 1, &out), GEO_ERR_INVALID_ARG);
+    EXPECT_TRUE(out == nullptr);
+}
+
 void test_security_hardening_regressions() {
     // 1. Deeply nested JSON must be rejected before recursive parse (no stack overflow)
     {
@@ -1166,10 +1195,8 @@ void test_security_hardening_regressions() {
         EXPECT_TRUE(out == nullptr);
     }
 
-    // 5. geo_nft_tx_inspect_json escapes/replaces invalid UTF-8 cleanly instead of failing
+    // 5. Geometry analysis reports invalid UTF-8 in a structured error.
     {
-        // Build a minimal valid NFT_CREATE raw tx via geo_nft_tx_new_transfer's layout isn't exposed,
-        // so verify geo_geometry_analyze_json handles invalid UTF-8 input cleanly without throwing.
         const std::string bad_utf8 = "{\"type\":\"\xff\xfe\"}";
         int is_valid = 1;
         char err[256] = {0};
@@ -1205,6 +1232,7 @@ int main() {
     test_libgeo_1_2_message_and_nft_payload_signing();
     test_libgeo_1_2_nft_tx_helpers();
     test_libgeo_1_2_geometry();
+    test_transaction_limits_and_outputs();
     test_security_hardening_regressions();
 
     if (g_failures != 0) {

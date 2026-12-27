@@ -21,7 +21,12 @@ if(ANDROID)
     # Android NDK provides <jni.h> in the sysroot without FindJNI.
     target_link_libraries(geo_jni PRIVATE geo)
 else()
-    find_package(JNI REQUIRED)
+    # This bridge only uses JNI. Headless JDKs do not ship the AWT headers.
+    if(CMAKE_VERSION VERSION_LESS 3.24)
+        find_package(JNI REQUIRED)
+    else()
+        find_package(JNI REQUIRED COMPONENTS JVM)
+    endif()
     target_include_directories(geo_jni PRIVATE ${JNI_INCLUDE_DIRS})
     target_link_libraries(geo_jni PRIVATE geo)
 endif()

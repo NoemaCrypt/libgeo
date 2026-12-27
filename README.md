@@ -26,10 +26,24 @@ find_package(libgeo 0.3.1 REQUIRED)
 target_link_libraries(my_app PRIVATE libgeo::geo)
 ```
 
+For a static-only installation, configure with `-DLIBGEO_BUILD_SHARED=OFF -DLIBGEO_BUILD_STATIC=ON`.
+The same `libgeo::geo` target then selects the archive. When both variants are installed,
+select the static component explicitly.
+
+```cmake
+find_package(libgeo 0.3.1 REQUIRED COMPONENTS static)
+target_link_libraries(my_app PRIVATE libgeo::geo_static)
+```
+
+The archive includes GeoCoin, GeographicLib and the selected liboqs objects.
+Static consumers also need OpenSSL, threads and the platform C++ runtime.
+
 ### `pkg-config`
 ```bash
 cc main.c $(pkg-config --cflags --libs libgeo)
 ```
+
+For a static-only installation use `pkg-config --static --cflags --libs libgeo`.
 
 ## Public C API
 
@@ -45,6 +59,20 @@ Header: `include/libgeo/libgeo.h` (`LIBGEO_API_VERSION = 1`, version `0.3.1`, `S
 - Prefixed message & raw NFT payload signing (`LIBGEO_1.2`): `geo_sign_message`, `geo_verify_message`, `geo_recover_message_signer`, `geo_sign_nft_payload`, `geo_verify_nft_payload_signature`, `geo_recover_nft_payload_signer`
 - Non-custodial NFT tx helpers (`LIBGEO_1.2`): `geo_nft_tx_new_transfer`, `geo_nft_tx_new_burn`, `geo_nft_tx_get_payload_to_sign`, `geo_nft_tx_set_signature`, `geo_nft_tx_sign_inplace`, `geo_nft_tx_verify_signature`, `geo_nft_tx_inspect_json`
 - Offline WGS84 geometry (`LIBGEO_1.2`): `geo_geometry_analyze_json`, `geo_geometry_convert_json`
+
+### Geometry conversion
+
+Native polygons use WGS84 geodesics. GeoJSON uses straight segments in longitude
+and latitude. Conversion subdivides edges as needed in both directions. Choose
+`tolerance_m` between 0.001 and 1000 metres. Analysis uses one metre.
+
+GeoJSON input supports Polygon, MultiPolygon and a Feature containing either.
+Close each ring, split edges at the antimeridian and use longitude before latitude.
+Optional altitude is ignored. Native geometry allows 16 parts, 64 rings and
+256 vertices in total, including any extra vertices needed on import. If import
+exceeds this limit, increase the tolerance or simplify the source geometry.
+Export can produce a MultiPolygon at the antimeridian or a display geometry with
+more than 256 vertices. Keep the original native coordinates for storage.
 
 ## Bindings
 

@@ -46,6 +46,26 @@ final class LibGeoSwiftTests: XCTestCase {
         XCTAssertTrue(try LibGeo.multisigVerify(ms))
     }
 
+    func testFullStringsAreCheckedBeforeCallingC() throws {
+        let first = try LibGeo.deriveAddress(privateKey32: makeSeed(1))
+        let second = try LibGeo.deriveAddress(privateKey32: makeSeed(2))
+        let invalid = first + "\0extra"
+        XCTAssertFalse(try LibGeo.verifyAddress(invalid))
+        let ms = try LibGeo.multisigCreate(m: 2, n: 2, participants: [first, second])
+        XCTAssertFalse(try LibGeo.multisigVerify(ms + "\0extra"))
+        XCTAssertThrowsError(try LibGeo.multisigCreate(m: 2, n: 2, participants: [invalid, second]))
+        let tx = try GeoTransaction()
+        XCTAssertThrowsError(try tx.addOutput(value: 500, address: invalid))
+        XCTAssertEqual(try tx.outputCount(), 0)
+        XCTAssertThrowsError(try GeoTransaction.nftTransfer(
+            nftId32: makeSeed(3), from: first, to: second + "\0extra", feeAngles: 500, timestamp: 1))
+        XCTAssertThrowsError(try GeoTransaction.nftBurn(
+            nftId32: makeSeed(3), owner: invalid, feeAngles: 500, timestamp: 1))
+        let json = #"{"type":"Polygon","coordinates":[[[0,0],[0.01,0],[0,0.01],[0,0]]]}"# + "\0extra"
+        XCTAssertThrowsError(try LibGeo.geometryAnalyzeJSON(json))
+        XCTAssertThrowsError(try LibGeo.geometryConvertJSON(json, toGeoJSON: false))
+    }
+
     func testTransactionRoundTripAndFees() throws {
         XCTAssertEqual(try LibGeo.estimateMinFee(forSerializedSize: 0), 500)
         XCTAssertEqual(try LibGeo.estimateMinFee(forSerializedSize: 1000), 2000)

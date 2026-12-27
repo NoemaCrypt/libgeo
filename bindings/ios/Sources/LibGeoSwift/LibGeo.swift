@@ -48,6 +48,13 @@ private func checkStatus(_ code: geo_status_t) throws {
     }
 }
 
+// withCString and strdup expose only the prefix before an embedded zero to C.
+private func checkCString(_ value: String) throws {
+    guard !value.utf8.contains(0) else {
+        throw GeoError.invalidInput("String contains an embedded NUL character")
+    }
+}
+
 public enum LibGeo {
     public static var apiVersion: UInt32 {
         geo_api_version()
@@ -157,6 +164,7 @@ public enum LibGeo {
     }
 
     public static func verifyAddress(_ address: String) throws -> Bool {
+        guard !address.utf8.contains(0) else { return false }
         var valid: Int32 = 0
         let code = address.withCString { cstr in
             geo_verify_address(cstr, &valid)
@@ -255,6 +263,7 @@ public enum LibGeo {
         guard participants.count == Int(n) else {
             throw GeoError.invalidInput("participants.count must equal n")
         }
+        try participants.forEach(checkCString)
 
         var out = [CChar](repeating: 0, count: Int(LIBGEO_ADDRESS_MAX_LEN))
         let cStrings = participants.map { strdup($0) }
@@ -282,6 +291,7 @@ public enum LibGeo {
     }
 
     public static func multisigVerify(_ multisigAddress: String) throws -> Bool {
+        guard !multisigAddress.utf8.contains(0) else { return false }
         var valid: Int32 = 0
         let code = multisigAddress.withCString { cstr in
             geo_multisig_verify(cstr, &valid)
@@ -521,6 +531,7 @@ public enum LibGeo {
     }
 
     public static func geometryAnalyzeJSON(_ geometryJSON: String) throws -> GeometryAnalysis {
+        try checkCString(geometryJSON)
         var valid: Int32 = 0
         var area: Double = 0
         var perimeter: Double = 0
@@ -542,6 +553,7 @@ public enum LibGeo {
         toGeoJSON: Bool,
         toleranceM: Double = 1.0
     ) throws -> String {
+        try checkCString(inputJSON)
         var needed: Int = 0
         let probe = inputJSON.withCString { cstr in
             geo_geometry_convert_json(cstr, toGeoJSON ? 1 : 0, toleranceM, nil, 0, &needed)
@@ -764,6 +776,7 @@ public final class GeoTransaction {
     }
 
     public func addOutput(value: Int64, address: String) throws {
+        try checkCString(address)
         let tx = try requireHandle()
         let code = address.withCString { cstr in
             geo_tx_add_output(tx, value, cstr)
@@ -866,6 +879,8 @@ public final class GeoTransaction {
         feeAngles: Int64,
         timestamp: UInt64
     ) throws -> GeoTransaction {
+        try checkCString(from)
+        try checkCString(to)
         guard nftId32.count == Int(LIBGEO_HASH32_LEN) else {
             throw GeoError.invalidInput("nftId32 must be 32 bytes")
         }
@@ -897,6 +912,7 @@ public final class GeoTransaction {
         feeAngles: Int64,
         timestamp: UInt64
     ) throws -> GeoTransaction {
+        try checkCString(owner)
         guard nftId32.count == Int(LIBGEO_HASH32_LEN) else {
             throw GeoError.invalidInput("nftId32 must be 32 bytes")
         }
